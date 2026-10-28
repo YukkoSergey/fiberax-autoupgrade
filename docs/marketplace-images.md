@@ -82,7 +82,12 @@ Add an object to `apps.json`:
 - `cleanup` — built-in safe cleanup commands (`bin` — required command, `container` — run inside the container,
   `foreach` — run for every path found);
 - `advice` — a hint to the owner about what usually grows and how to limit it (currently in Ukrainian; see the
-  multilingual requirement in the plan, §7).
+  multilingual requirement in the plan, §7);
+- `s3` — only for software that can keep its growing data in S3-compatible object storage: `what` (which data),
+  `how` (how to switch it on), `migrate` (what to do with the data already on disk), `docs` (link). When this data
+  is among the top growers, the disk e-mail recommends moving it to S3 instead of buying disk. Add it only where
+  the software supports S3 natively or through a well-established plugin or adapter; currently Nextcloud,
+  WordPress, Ghost, GitLab, Gitea and Plesk (backups).
 
 After adding or changing a profile, check it on a real server:
 `python3 tools/test_images.py --token ... --out ... --images "<image name>"`.

@@ -19,6 +19,11 @@ A single Python 3 file using only the standard library. Runs as a systemd servic
 4. if something else is growing — an e-mail only: which directory, who owns it (container, pod, service,
    process) and by how much it grew.
 
+If the growing data belongs to software that can store it in S3 (Nextcloud, WordPress, Ghost, GitLab, Gitea, Plesk
+backups — the `s3` field in [`apps.json`](apps.json)), the e-mail recommends moving it to S3-compatible object
+storage, with how to switch it on and how to migrate existing data. The reason: on Fiberax a server disk can only
+grow, so every gigabyte bought stays on the bill even after the data is gone.
+
 **Memory** → +1 GB if, over 15 minutes, less than 10% is available on average, or memory pressure (PSI) is above
 10%, or the kernel killed a process because the whole machine ran out of memory. If a process was killed because
 its own container limit was hit, only an e-mail is sent; VM memory is not increased.
@@ -217,6 +222,15 @@ The daemon has been running on a Nextcloud VM (Debian 13, Cluster Server, Docker
 - Memory and swap ran out while the services were restart-looping, so the daemon queued +1 GB of memory. It was
   cancelled with `vm-guardian hold memory_mb`; memory is being observed on this VM for now.
 - The night after the cleanup, the daemon cancelled its own queued disk increase because space had been freed.
+
+### Production VM `nc.u-ai.cloud`, 28 Oct 2026
+
+- **Disk at 99% again, autoscaling stopped by the spending ceiling.** Nextcloud user data (23.9 GB, 35k files)
+  was moved by hand to Fiberax Object Storage as Nextcloud's primary storage; disk usage dropped from 97% to 59%.
+  The 62 GB disk stays, because the API only grows disks — the two gigabytes the daemon bought on 14 Oct are
+  permanent. This is why the disk e-mail now recommends S3 for software that supports it (`s3` in `apps.json`).
+- Cores and memory were then reduced through the API (9 → 4 cores, 12 → 8 GB; one restart). The daemon does not
+  reduce resources itself.
 
 ## Further plans
 

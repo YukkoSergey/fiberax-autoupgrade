@@ -1391,6 +1391,21 @@ class Guardian:
             hit = self.app_of(p, inv)
             if hit and hit not in advised and hit["app"].get("advice"):
                 advised.append(hit)
+        s3 = []
+        for p, g, s in top:
+            hit = self.app_of(p, inv)
+            if hit and hit not in s3 and hit["app"].get("s3"):
+                s3.append(hit)
+        if s3:
+            where += ("\nРЕКОМЕНДАЦІЯ: перенести дані в S3 замість докупівлі диска.\n"
+                      "Диск сервера через API можна лише збільшити - кожен докуплений гігабайт лишається в рахунку "
+                      "назавжди, навіть коли дані підуть. Цей софт уміє тримати дані в S3-сумісному об'єктному "
+                      "сховищі (Fiberax Object Storage), тоді диску потрібна лише система й БД:\n" +
+                      "".join(f"  {h['app']['name']}: {h['app']['s3']['what']}\n"
+                              f"      як: {h['app']['s3']['how']}\n"
+                              + (f"      наявні дані: {h['app']['s3']['migrate']}\n" if h['app']['s3'].get('migrate') else "")
+                              + (f"      документація: {h['app']['s3']['docs']}\n" if h['app']['s3'].get('docs') else "")
+                              for h in s3))
         if advised:
             where += "\nЩо відомо про цей софт:\n" + "".join(f"  {h['app']['name']}: {h['app']['advice']}\n" for h in advised)
         baks = []
@@ -1562,6 +1577,8 @@ class Guardian:
                 print(f"      дані:   {d}{'   [диск докуповується]' if self.is_growable(d) else ''}")
             for b in h["backups"]:
                 print(f"      бекапи: {b}")
+            if a.get("s3"):
+                print(f"      S3:     {a['s3']['what']}")
             for c in a.get("cleanup", []):
                 for name, cmd in self.cleanup_cmds(c, h):
                     print(f"      чищення: {' '.join(cmd)}")
