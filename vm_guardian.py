@@ -65,7 +65,11 @@ DEFAULTS = {
     "disk_used_pct": 85,                    # "не вистачає диска": зайнято >= цього...
     "disk_min_free_gb": 6,                  # ...або вільно менше цього
     "disk_step_gb": 1,
-    "disk_diag_cooldown_h": 6,
+    "disk_diag_cooldown_h": 6,              # повна діагностика (du, лист "що росте") не частіше
+    "disk_cleanup_cooldown_min": 15,        # самостійне прибирання при нестачі диска - не частіше; не залежить від
+                                            #    кулдауну діагностики/листів і від стелі витрат (нічого не купує)
+    "disk_critical_free_pct": 7,            # вільно менше цього % - аварія: прибирання раз на 2 хв і терміновий лист
+                                            #    (kubelet k3s за замовчуванням виселяє поди при < 5% вільного)
     "mem_avail_pct": 10,                    # середній MemAvailable за вікно нижче цього
     "mem_psi_pct": 10,                      # ...або тиск пам'яті (PSI some) у середньому вище цього:
                                             #    процеси стільки % часу чекали на пам'ять (своп, витіснення кешу)
@@ -87,6 +91,7 @@ DEFAULTS = {
     "quiet_hour_utc": None,                 # число -> примусово, None -> з метрик API
     # логи
     "log_big_mb": 100,
+    "app_log_big_mb": 50,                   # логи відомого софту (apps.json "logs") беремо в logrotate вже з цього розміру
     "log_roots": ["/var/log", "/root", "/home/*", "/opt", "/srv", "/var/www", "/usr/local", "/data"],
     "log_volume_depth": 3,                  # наскільки глибоко шукати *.log у томах контейнерів
     "log_extra_globs": ["/var/lib/docker/containers/*/*-json.log"],
@@ -100,6 +105,16 @@ DEFAULTS = {
     "cache_max_age_days": 30,
     "cache_min_mb": 200,
     "journal_max_mb": 300,
+    # програми, що кладуть кожну версію окремим файлом/текою поруч зі старими: лишаємо old_versions_keep
+    # найновіших, а також ті, що запущені або на які веде посилання з bin; решту видаляємо
+    "old_versions": [
+        {"name": "Claude Code", "dirs": ["/root/.local/share/claude/versions", "/home/*/.local/share/claude/versions"]},
+        {"name": "VS Code Server", "dirs": ["/root/.vscode-server/bin", "/home/*/.vscode-server/bin",
+                                            "/root/.vscode-server/cli/servers", "/home/*/.vscode-server/cli/servers"]},
+        {"name": "Cursor Server", "dirs": ["/root/.cursor-server/bin", "/home/*/.cursor-server/bin",
+                                           "/root/.cursor-server/cli/servers", "/home/*/.cursor-server/cli/servers"]},
+    ],
+    "old_versions_keep": 1,
     # дані, під які можна автоматично докуповувати диск (glob); задає власник у setup / allow-growth
     "grow_paths": [],
     "hold": [],                             # види ресурсів (disk_gb, memory_mb, cores), які лише спостерігаємо: лист без збільшення
@@ -237,7 +252,7 @@ class Guardian:
         except (OSError, ValueError, KeyError) as e:
             log(f"профілі софту не завантажено ({apps_file}): {e}")
         self.state = {"mail_sent": {}, "du": [], "pending": {}, "in_progress": None,
-                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0}
+                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0, "last_cleanup": 0}
         try:
             with open(self.cfg["state_file"]) as f:
                 self.state.update(json.load(f))
@@ -1184,15 +1199,20 @@ class Guardian:
         vols |= {src for src, _ in (inv or {}).get("mounts", []) if os.path.isdir(src) and src.count("/") >= 2}
         for v in vols:
             walk(v, self.cfg["log_volume_depth"], False)
-        for g in self.cfg["log_extra_globs"] + [g for hit in (inv or {}).get("apps", []) for g in hit["app"].get("logs", [])]:
+        for g in self.cfg["log_extra_globs"]:
             cand.update(glob.glob(g))
+        # логи відомого софту (напр. nextcloud.log) знаємо напевно - для них поріг нижчий
+        app_logs = {p for hit in (inv or {}).get("apps", []) for g in hit["app"].get("logs", []) for p in glob.glob(g)}
+        cand |= app_logs
+        app_big = min(big, self.cfg["app_log_big_mb"] * MB)
         found = []
         for p in cand:
             try:
                 st = os.lstat(p)
             except OSError:
                 continue
-            if os.path.isfile(p) and not os.path.islink(p) and st.st_blocks * 512 >= big and self.is_text_log(p):
+            if (os.path.isfile(p) and not os.path.islink(p)
+                    and st.st_blocks * 512 >= (app_big if p in app_logs else big) and self.is_text_log(p)):
                 found.append((p, st.st_blocks * 512, st))
         if not found:
             return []
@@ -1295,6 +1315,55 @@ class Guardian:
         found.update(known)                                 # профільні теки чистимо за їхнім власним віком
         return found
 
+    def old_versions(self):
+        """Старі версії програм з old_versions: [(назва, тека, [шляхи до видалення], байтів)].
+        Лишаємо old_versions_keep найновіших за mtime, свіжіші за добу (могло ще йти оновлення), запущені
+        (exe, змаплені файли, cwd будь-якого процесу) і ті, на які веде символьне посилання з bin."""
+        in_use = set()
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            for link in ("exe", "cwd"):
+                try:
+                    in_use.add(os.readlink(f"/proc/{pid}/{link}").removesuffix(" (deleted)"))
+                except OSError:
+                    pass
+            try:
+                with open(f"/proc/{pid}/maps") as f:
+                    for line in f:
+                        part = line.split(None, 5)
+                        if len(part) == 6 and part[5].startswith("/"):
+                            in_use.add(part[5].rstrip("\n").removesuffix(" (deleted)"))
+            except OSError:
+                pass
+        for b in ["/usr/local/bin", "/usr/bin", "/root/.local/bin", "/root/bin"] + glob.glob("/home/*/.local/bin"):
+            try:
+                for e in os.scandir(b):
+                    if e.is_symlink():
+                        in_use.add(os.path.realpath(e.path))
+            except OSError:
+                pass
+        keep_n, fresh = max(1, int(self.cfg["old_versions_keep"])), time.time() - 86400
+        out, seen = [], set()
+        for prog in self.cfg["old_versions"]:
+            for d in (p for g in prog["dirs"] for p in glob.glob(g)):
+                d = os.path.realpath(d)
+                if d in seen or not os.path.isdir(d):
+                    continue
+                seen.add(d)
+                try:
+                    vers = [(e.stat(follow_symlinks=False).st_mtime, e.path) for e in os.scandir(d)
+                            if not e.is_symlink() and not e.name.startswith(".")
+                            and not e.name.endswith((".json", ".lock", ".log", ".tmp", ".pid"))]
+                except OSError:
+                    continue
+                vers.sort(reverse=True)
+                drop = [p for i, (mt, p) in enumerate(vers)
+                        if i >= keep_n and mt < fresh and not any(self.inside(u, p) for u in in_use)]
+                if drop:
+                    rc, du = run(["du", "-scb"] + drop)
+                    size = int(du.split()[-2]) if rc == 0 and len(du.split()) >= 2 and du.split()[-2].isdigit() else 0
+                    out.append((prog["name"], d, drop, size))
+        return out
+
     def clean_caches(self, inv):
         """Чистить старе з кешів. Повертає рядки звіту."""
         report, dry = [], self.cfg["dry_run"]
@@ -1331,6 +1400,21 @@ class Guardian:
             for c in hit["app"].get("cleanup", []):
                 for name, cmd in self.cleanup_cmds(c, hit):
                     step(name, cmd)
+
+        def remove(paths):
+            for p in paths:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+            return f"{len(paths)} removed"
+
+        for name, d, drop, size in self.old_versions():
+            step(f"{name}: видалив старі версії ({', '.join(os.path.basename(p) for p in drop)}) у {d}",
+                 fn=lambda drop=drop: remove(drop))
         protected = tuple(CACHE_PROTECTED) + tuple(self.cfg["cache_exclude"])
 
         def purge(d, age):
@@ -1362,6 +1446,43 @@ class Guardian:
                 if p.startswith(("/var/lib/docker/volumes/", "/var/lib/rancher/k3s/storage/", "/var/lib/kubelet/pods/"))
                 and CACHE_NAME.search(os.path.basename(p)) and s >= self.cfg["cache_min_mb"] * MB]
         return sorted(rows, key=lambda x: -x[1])[:5]
+
+    def quick_cleanup(self, critical=False):
+        """Прибирання між діагностиками, поки диска мало: великі логи в logrotate, старе з кешів.
+        Повертає рядки звіту."""
+        cfg = self.cfg
+        d0 = self.disk()
+        inv = self.inventory()
+        actions = []
+        logs = self.big_unrotated_logs(inv)
+        if logs:
+            actions += self.add_logrotate(logs)
+        if self.disk_low():
+            actions += self.clean_caches(inv)
+        d1 = self.disk()
+        freed = d1["free"] - d0["free"]
+        after = f"Після цього: зайнято {d1['used_pct']:.0f}%, вільно {fmt_size(d1['free'])}."
+        if actions:
+            log(f"quick cleanup: freed {fmt_size(freed)}; " + "; ".join(actions))
+        if cfg["dry_run"]:
+            return actions
+        # звіт про зроблене надсилаємо, але не на кожну дрібницю раз на 15 хв
+        if logs or freed >= 100 * MB:
+            self.mail("Диск закінчувався — підчистив сам",
+                      f"На {cfg['disk_mount']} було вільно {fmt_size(d0['free'])}.\n\nЩо я зробив:\n"
+                      + "".join(f"  - {a}\n" for a in actions) + after)
+        if critical and d1["free"] < cfg["disk_critical_free_pct"] / 100 * d1["total"]:
+            k8s = os.path.isdir("/var/lib/kubelet")
+            self.mail("ТЕРМІНОВО: диск майже заповнений",
+                      f"На {cfg['disk_mount']} вільно лише {fmt_size(d1['free'])} ({100 - d1['used_pct']:.0f}%), "
+                      f"менше аварійного порогу {cfg['disk_critical_free_pct']}%.\n"
+                      + ("На машині працює kubelet (k3s/Kubernetes): за замовчуванням він виселяє поди, коли вільного "
+                         "менше 5%, тобто сервіси в k8s можуть зупинитись.\n" if k8s else "")
+                      + "\nАвтоматично підчистити більше нічого не вдалося"
+                      + (":\n" + "".join(f"  - {a}\n" for a in actions) if actions else ".\n")
+                      + f"{after}\n\nЩо займає місце: vm-guardian status; повний звіт прийде з наступною діагностикою.",
+                      key="disk-critical")
+        return actions
 
     def diagnose_disk(self):
         """п.2: чому не вистачає диска і що з цим робити."""
@@ -1510,10 +1631,19 @@ class Guardian:
             return
         if now - (st["du"][-1]["ts"] if st["du"] else 0) > cfg["du_interval_h"] * 3600:
             self.du_snapshot()
-        if self.disk_low() and now - st["last_diag"] > cfg["disk_diag_cooldown_h"] * 3600 and "disk_gb" not in st["pending"]:
-            st["last_diag"] = now
-            self.save()
-            self.diagnose_disk()
+        if self.disk_low():
+            d = self.disk()
+            critical = d["free"] < cfg["disk_critical_free_pct"] / 100 * d["total"]
+            if now - st["last_diag"] > cfg["disk_diag_cooldown_h"] * 3600 and "disk_gb" not in st["pending"]:
+                st["last_diag"] = st["last_cleanup"] = now
+                self.save()
+                self.diagnose_disk()                    # діагностика сама теж прибирає
+            elif now - st.get("last_cleanup", 0) >= (120 if critical else cfg["disk_cleanup_cooldown_min"] * 60):
+                # прибирання не чекає ні кулдауну діагностики, ні нічного вікна для докупівлі диска,
+                # ні стелі витрат: воно нічого не купує
+                st["last_cleanup"] = now
+                self.save()
+                self.quick_cleanup(critical)
         mem = self.window("mem_avail_pct", cfg["mem_window_min"])
         psi = self.window("mem_psi", cfg["mem_window_min"])
         why = None
@@ -1640,6 +1770,10 @@ def main():
         print("Великі логи поза logrotate:" if logs else "Великих логів поза logrotate немає.")
         for p, s, _ in logs:
             print(f"  {fmt_size(s):>10}  {p}")
+        vers = g.old_versions()
+        print("Старі версії програм (видаляться):" if vers else "Старих версій програм, які можна видалити, немає.")
+        for name, d, drop, size in vers:
+            print(f"  {fmt_size(size):>10}  {name}: {', '.join(os.path.basename(p) for p in drop)}  ({d})")
         print("Теки-кеші:")
         for p, (why, age) in sorted(g.find_caches(g.inventory()).items()):
             print(f"  {p}  ({why}, файли старші за {age} днів)")

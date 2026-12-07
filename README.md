@@ -14,10 +14,18 @@ A single Python 3 file using only the standard library. Runs as a systemd servic
    right away;
 2. caches are cleaned: journald, apt/dnf, Docker build cache and untagged images, the Nextcloud trash bin and
    old versions (by Nextcloud's own retention policy), plus cache directories found by their signature
-   (`cache`, `.cache`, `tmp`, `CACHEDIR.TAG`) — only files nobody has touched for more than 30 days;
+   (`cache`, `.cache`, `tmp`, `CACHEDIR.TAG`) — only files nobody has touched for more than 30 days; old versions of
+   programs that keep every update next to the previous ones (Claude Code, VS Code Server, Cursor Server);
 3. if space is still short and data from the allowed list (`grow_paths`) has grown — an e-mail and +1 GB of disk;
 4. if something else is growing — an e-mail only: which directory, who owns it (container, pod, service,
    process) and by how much it grew.
+
+Steps 1–2 (rotating logs and cleaning caches) run every 15 minutes while space is short (`disk_cleanup_cooldown_min`).
+They do not wait for the 6-hour cooldown of the full diagnosis and its e-mail (`disk_diag_cooldown_h`), for the night
+window, or for the spending ceiling, because cleaning buys nothing. Logs of known software (the `logs` field in
+`apps.json`, e.g. `nextcloud.log`) go into logrotate from 50 MB (`app_log_big_mb`); other logs from 100 MB. Below 7% free
+(`disk_critical_free_pct`) the daemon cleans every 2 minutes and sends an urgent e-mail: by default the k3s/Kubernetes
+kubelet evicts pods once less than 5% of the disk is free.
 
 If the growing data belongs to software that can store it in S3 (Nextcloud, WordPress, Ghost, GitLab, Gitea, Plesk
 backups — the `s3` field in [`apps.json`](apps.json)), the e-mail recommends moving it to S3-compatible object
@@ -134,6 +142,15 @@ to fetch again — add it to `cache_exclude`:
 
 The exclusion covers the directory itself and everything inside it. After changing the config:
 `systemctl restart vm-guardian`.
+
+Old versions of programs listed in `old_versions` (Claude Code in `~/.local/share/claude/versions`, VS Code Server
+and Cursor Server in `~/.vscode-server` / `~/.cursor-server`, for root and every user in `/home`) are removed whole.
+What stays: the newest `old_versions_keep` (1) by modification time, anything newer than a day (an update may still
+be in progress), any version a running process uses (its executable, a mapped file or its working directory) and any
+version a symlink in a `bin` directory points to. A version that is still running is removed by a later cleanup,
+after the process exits. To add a program, set `old_versions` in the config to the default list plus an entry like
+`{"name": "...", "dirs": ["/root/.example/versions"]}` (the config value replaces the default list);
+`vm-guardian diagnose` lists what would be removed.
 
 ## What it does not do
 
