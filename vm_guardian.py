@@ -1519,13 +1519,14 @@ class Guardian:
         st = self.state
         seen = set(st.get("evicted_seen", []))
         new = [p for p in pods if p.get("status", {}).get("reason") == "Evicted" and p["metadata"]["uid"] not in seen]
-        if not new:
-            return
-        first_run = not st.get("evicted_seen") and not st.get("evict_last")
-        st["evicted_seen"] = (st.get("evicted_seen", []) + [p["metadata"]["uid"] for p in new])[-3000:]
-        if first_run:                                       # старі виселення, що були до запуску демона - не тривога
+        if not st.get("evict_init"):                        # найперша перевірка: наявні виселення старі - не тривога
+            st["evict_init"] = True
+            st["evicted_seen"] = [p["metadata"]["uid"] for p in new][-3000:]
             self.save()
             return
+        if not new:
+            return
+        st["evicted_seen"] = (st.get("evicted_seen", []) + [p["metadata"]["uid"] for p in new])[-3000:]
         st["evict_last"] = time.time()
         self.save()
         rc, nodes = run(kc + ["get", "nodes", "-o", "json"], timeout=30)
