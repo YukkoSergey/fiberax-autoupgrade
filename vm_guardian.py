@@ -84,6 +84,9 @@ DEFAULTS = {
     "cpu_busy_pct": 85,                     # середнє завантаження CPU за вікно вище цього
     "cpu_window_min": 30,
     "cpu_step": 1,
+    "short_grow_after_windows": 5,          # пам'яті/CPU не вистачає безперервно довше за стільки вікон (mem_window_min /
+    "short_grow_pct": 10,                   #    cpu_window_min) - додати стільки % (не менше кроку) і, якщо не влазить
+                                            #    у стелю, підняти її так само, як для диска (ceiling_raise_eur)
     # бюджет
     # бюджет - задається через `vm-guardian setup`, бо залежить від ціни конкретної VM
     "baseline_eur": None,                   # місячна вартість VM на момент setup
@@ -960,6 +963,7 @@ class Guardian:
                       f"Стеля автозбільшення: {self.cfg['stop_eur']} EUR/міс; "
                       f"усього я додав {self.state['added_eur']:.2f} EUR/міс.")
         self.state["in_progress"] = None
+        self.state.pop("short_since", None)                 # після збільшення рахуємо нестачу заново
         self.samples.clear()
         self.save()
 
@@ -1551,6 +1555,35 @@ class Guardian:
             return
         self.request_resize("disk_gb", step, reason, getattr(self, "last_disk_details", "") or "", auto_ceiling=True)
 
+    def short_clear(self, kind):
+        if self.state.get("short_since", {}).pop(kind, None) is not None:
+            self.save()
+
+    def short_step(self, kind, why):
+        """Пам'яті/CPU не вистачає. Повертає (крок, тривала_нестача, why). Нестача безперервно довше за
+        short_grow_after_windows вікон - як із диском після марних прибирань: +short_grow_pct (не менше звичайного
+        кроку) і стеля витрат піднімається, якщо треба (auto_ceiling)."""
+        cfg, st = self.cfg, self.state
+        since = st.setdefault("short_since", {})
+        if kind not in since:
+            since[kind] = time.time()
+            self.save()
+        win = cfg["mem_window_min"] if kind == "memory_mb" else cfg["cpu_window_min"]
+        lasted = time.time() - since[kind]
+        base = cfg["mem_step_mb"] if kind == "memory_mb" else cfg["cpu_step"]
+        if lasted <= cfg["short_grow_after_windows"] * win * 60:
+            return base, False, why
+        pct = cfg["short_grow_pct"]
+        if kind == "memory_mb":
+            total_mb = self.meminfo()["MemTotal"] // MB
+            step = max(base, -(-total_mb * pct // (100 * 1024)) * 1024)     # 10% вгору до цілого ГБ
+            add = f"+{step // 1024} ГБ"
+        else:
+            step = max(base, -(-os.cpu_count() * pct // 100))
+            add = f"ядер +{step}"
+        return step, True, (f"{why}. Нестача триває вже {lasted / 3600:.1f} год без перерви - "
+                            f"додаю {pct}% ({add}).")
+
     def check_evictions(self):
         """k8s: нові виселені поди (status.reason=Evicted) -> лист-тривога. Перевіряє не частіше раз на 2 хв."""
         if not (shutil.which("k3s") or shutil.which("kubectl")) or time.time() - getattr(self, "_evict_ts", 0) < 120:
@@ -1791,13 +1824,20 @@ class Guardian:
                    f"(тиск пам'яті PSI, поріг {cfg['mem_psi_pct']}%); доступно {s['mem_avail_pct']:.0f}%, "
                    f"своп зайнято {(mi['SwapTotal'] - mi['SwapFree']) // MB} з {mi['SwapTotal'] // MB} МБ")
         if why:
-            self.request_resize("memory_mb", cfg["mem_step_mb"], "Пам'ять: " + why,
-                                "Найбільші споживачі пам'яті:\n" + self.top_procs("rss"))
+            step, persistent, why = self.short_step("memory_mb", why)
+            self.request_resize("memory_mb", step, "Пам'ять: " + why,
+                                "Найбільші споживачі пам'яті:\n" + self.top_procs("rss"), auto_ceiling=persistent)
+        else:
+            self.short_clear("memory_mb")
         cpu = self.window("cpu", cfg["cpu_window_min"])
         if cpu is not None and cpu > cfg["cpu_busy_pct"]:
-            self.request_resize("cores", cfg["cpu_step"],
-                                f"CPU: середнє завантаження {cpu:.0f}% за {cfg['cpu_window_min']} хв (поріг {cfg['cpu_busy_pct']}%), ядер {os.cpu_count()}",
-                                "Найбільші споживачі CPU:\n" + self.top_procs("pcpu"))
+            step, persistent, why = self.short_step(
+                "cores", f"середнє завантаження {cpu:.0f}% за {cfg['cpu_window_min']} хв (поріг {cfg['cpu_busy_pct']}%), "
+                         f"ядер {os.cpu_count()}")
+            self.request_resize("cores", step, "CPU: " + why,
+                                "Найбільші споживачі CPU:\n" + self.top_procs("pcpu"), auto_ceiling=persistent)
+        else:
+            self.short_clear("cores")
         self.execute_pending()
 
     def loop(self):

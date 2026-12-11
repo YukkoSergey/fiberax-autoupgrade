@@ -54,6 +54,11 @@ its own container limit was hit, only an e-mail is sent; VM memory is not increa
 
 **CPU** → +1 core if the average load over 30 minutes is above 85%.
 
+If memory or CPU stays short without a break for more than 5 windows (`short_grow_after_windows`: 75 minutes for
+memory, 150 for CPU), the step becomes 10% of the current size (`short_grow_pct`, rounded up to a whole GB or core,
+never less than the normal step), and an increase that does not fit under the spending ceiling raises the ceiling
+the same way as for the disk (`ceiling_raise_eur`). The count starts again after every increase.
+
 **Money.** Before every increase the daemon calculates the monthly cost of the VM (assuming it is never powered
 off) before and after the change, checks through the API that the increase is possible, and compares it with the
 limits:
