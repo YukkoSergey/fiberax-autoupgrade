@@ -17,15 +17,28 @@ A single Python 3 file using only the standard library. Runs as a systemd servic
    (`cache`, `.cache`, `tmp`, `CACHEDIR.TAG`) — only files nobody has touched for more than 30 days; old versions of
    programs that keep every update next to the previous ones (Claude Code, VS Code Server, Cursor Server);
 3. if space is still short and data from the allowed list (`grow_paths`) has grown — an e-mail and +1 GB of disk;
-4. if something else is growing — an e-mail only: which directory, who owns it (container, pod, service,
-   process) and by how much it grew.
+4. if something else is growing — no e-mail and no increase yet; if cleaning keeps failing (more than 5 times in a
+   row), +10% of disk, and the e-mail about it says which directory grew, who owns it (container, pod, service,
+   process) and by how much.
 
 Steps 1–2 (rotating logs and cleaning caches) run every 15 minutes while space is short (`disk_cleanup_cooldown_min`).
 They do not wait for the 6-hour cooldown of the full diagnosis and its e-mail (`disk_diag_cooldown_h`), for the night
 window, or for the spending ceiling, because cleaning buys nothing. Logs of known software (the `logs` field in
 `apps.json`, e.g. `nextcloud.log`) go into logrotate from 50 MB (`app_log_big_mb`); other logs from 100 MB. Below 7% free
-(`disk_critical_free_pct`) the daemon cleans every 2 minutes and sends an urgent e-mail: by default the k3s/Kubernetes
-kubelet evicts pods once less than 5% of the disk is free.
+(`disk_critical_free_pct`) the daemon cleans every 2 minutes: by default the k3s/Kubernetes kubelet evicts pods once
+less than 5% of the disk is free.
+
+If space is still short after more than 5 cleanups in a row (`disk_grow_after_cleanups`), the disk is increased by
+10% (`disk_grow_pct`, rounded up to a whole GB) whatever is growing, through the same path as other increases: the
+spending ceiling, `hold` and the night window apply. A queued increase is normally dropped if space was freed before
+the night window, but not when Kubernetes evicted pods in the last 24 hours: kubelet then frees space itself by
+deleting the images of the evicted pods, and the pods pull them again.
+
+E-mails: a successful cleanup is silent (journal only), and so is a disk that is short of space with nothing allowed
+to grow. On a machine with k3s/Kubernetes the alarm is evicted pods: as soon as new pods are evicted (checked every
+2 minutes) an e-mail lists them, the kubelet reason and node pressure, at most once an hour (`evict_alert_cooldown_h`).
+Without Kubernetes the alarm is the urgent e-mail below 7% free. E-mails about spending (planned, done, refused or
+stopped increases) are still sent.
 
 If the growing data belongs to software that can store it in S3 (Nextcloud, WordPress, Ghost, GitLab, Gitea, Plesk
 backups — the `s3` field in [`apps.json`](apps.json)), the e-mail recommends moving it to S3-compatible object

@@ -38,7 +38,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections import deque
+from collections import Counter as collections_counter, deque
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
@@ -68,6 +68,9 @@ DEFAULTS = {
     "disk_diag_cooldown_h": 6,              # повна діагностика (du, лист "що росте") не частіше
     "disk_cleanup_cooldown_min": 15,        # самостійне прибирання при нестачі диска - не частіше; не залежить від
                                             #    кулдауну діагностики/листів і від стелі витрат (нічого не купує)
+    "disk_grow_after_cleanups": 5,          # більше стількох прибирань поспіль, а місця все одно мало -
+    "disk_grow_pct": 10,                    #    докупити диск на стільки % (будь-які дані; стеля витрат діє)
+    "evict_alert_cooldown_h": 1,            # лист про виселення подів k8s - не частіше
     "disk_critical_free_pct": 7,            # вільно менше цього % - аварія: прибирання раз на 2 хв і терміновий лист
                                             #    (kubelet k3s за замовчуванням виселяє поди при < 5% вільного)
     "mem_avail_pct": 10,                    # середній MemAvailable за вікно нижче цього
@@ -252,7 +255,8 @@ class Guardian:
         except (OSError, ValueError, KeyError) as e:
             log(f"профілі софту не завантажено ({apps_file}): {e}")
         self.state = {"mail_sent": {}, "du": [], "pending": {}, "in_progress": None,
-                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0, "last_cleanup": 0}
+                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0, "last_cleanup": 0,
+                      "cleanups_low": 0, "evicted_seen": [], "evict_last": 0}
         try:
             with open(self.cfg["state_file"]) as f:
                 self.state.update(json.load(f))
@@ -275,13 +279,13 @@ class Guardian:
             os.fsync(f.fileno())
         os.replace(tmp, path)
 
-    def mail(self, subject, body, key=None):
-        """Лист на mail_to. key задає антиспам: той самий key не частіше mail_cooldown_h."""
+    def mail(self, subject, body, key=None, cooldown_h=None):
+        """Лист на mail_to. key задає антиспам: той самий key не частіше mail_cooldown_h (або cooldown_h)."""
         now = time.time()
         if not self.cfg["mail_to"]:
             log(f"mail_to не задано (vm-guardian setup), лист не надіслано: {subject}")
             return False
-        if key and now - self.state["mail_sent"].get(key, 0) < self.cfg["mail_cooldown_h"] * 3600:
+        if key and now - self.state["mail_sent"].get(key, 0) < (cooldown_h or self.cfg["mail_cooldown_h"]) * 3600:
             log(f"mail suppressed (cooldown) [{key}] {subject}")
             return False
         host = socket.gethostname()
@@ -772,7 +776,7 @@ class Guardian:
         # місце могли звільнити вручну, поки чекали тихої години - тоді диск не докуповуємо
         # (пам'ять і CPU так не перевіряю: вночі навантаження завжди нижче, ніж тоді, коли його виміряли)
         p = st["pending"].get("disk_gb")
-        if p and not p.get("target") and not self.disk_low():
+        if p and not p.get("target") and not self.disk_low() and time.time() - st.get("evict_last", 0) > 86400:
             d = self.disk()
             del st["pending"]["disk_gb"]
             self.save()
@@ -903,7 +907,9 @@ class Guardian:
                       f"Зміни:\n{lines}\nПісля перезавантаження не бачу: {'; '.join(missing)}.\n{now_txt}{cost}"
                       "Перевір VM у панелі Fiberax (можливо, потрібен повний stop/start).")
         else:
-            self.mail("Ресурси збільшено" + (" (з перезавантаженням)" if ip["reboots"] else " (без перезавантаження)"),
+            # Fiberax може перезапустити VM і сам, без нашого reboot: дивимось на час завантаження
+            rebooted = ip["reboots"] or time.time() - float(open("/proc/uptime").read().split()[0]) > ip["ts"]
+            self.mail("Ресурси збільшено" + (" (з перезавантаженням)" if rebooted else " (без перезавантаження)"),
                       f"Зміни:\n{lines}\n{now_txt}{cost}"
                       f"Стеля автозбільшення: {self.cfg['stop_eur']} EUR/міс; "
                       f"усього я додав {self.state['added_eur']:.2f} EUR/міс.")
@@ -1466,13 +1472,11 @@ class Guardian:
             log(f"quick cleanup: freed {fmt_size(freed)}; " + "; ".join(actions))
         if cfg["dry_run"]:
             return actions
-        # звіт про зроблене надсилаємо, але не на кожну дрібницю раз на 15 хв
-        if logs or freed >= 100 * MB:
-            self.mail("Диск закінчувався — підчистив сам",
-                      f"На {cfg['disk_mount']} було вільно {fmt_size(d0['free'])}.\n\nЩо я зробив:\n"
-                      + "".join(f"  - {a}\n" for a in actions) + after)
-        if critical and d1["free"] < cfg["disk_critical_free_pct"] / 100 * d1["total"]:
-            k8s = os.path.isdir("/var/lib/kubelet")
+        # про вдале прибирання мовчимо (лише журнал). На машині з k8s тривога - лист про виселення подів
+        # (check_evictions), без k8s - аварійний лист про майже повний диск
+        if (critical and d1["free"] < cfg["disk_critical_free_pct"] / 100 * d1["total"]
+                and not os.path.isdir("/var/lib/kubelet")):
+            k8s = False
             self.mail("ТЕРМІНОВО: диск майже заповнений",
                       f"На {cfg['disk_mount']} вільно лише {fmt_size(d1['free'])} ({100 - d1['used_pct']:.0f}%), "
                       f"менше аварійного порогу {cfg['disk_critical_free_pct']}%.\n"
@@ -1483,6 +1487,74 @@ class Guardian:
                       + f"{after}\n\nЩо займає місце: vm-guardian status; повний звіт прийде з наступною діагностикою.",
                       key="disk-critical")
         return actions
+
+    def grow_after_cleanups(self):
+        """Прибирали більше disk_grow_after_cleanups разів поспіль, а місця все одно мало: +disk_grow_pct диска,
+        хоч би що росло. Стеля витрат, hold і нічне вікно діють як завжди (request_resize)."""
+        cfg, st = self.cfg, self.state
+        n = st.get("cleanups_low", 0)
+        if n <= cfg["disk_grow_after_cleanups"] or "disk_gb" in st["pending"] or st["in_progress"]:
+            return
+        d = self.disk()
+        step = max(1, -(-round(d["total"] / GB) * cfg["disk_grow_pct"] // 100))     # 10% вгору до цілого ГБ
+        reason = (f"Диск: прибирав {n} разів поспіль, але місця все одно мало - на {cfg['disk_mount']} зайнято "
+                  f"{d['used_pct']:.0f}% з {d['total'] / GB:.1f} ГБ, вільно {fmt_size(d['free'])}. "
+                  f"Додаю {cfg['disk_grow_pct']}% (+{step} ГБ).")
+        if cfg["dry_run"]:
+            log("dry_run: would request +disk\n" + reason)
+            return
+        self.request_resize("disk_gb", step, reason, getattr(self, "last_disk_details", "") or "")
+
+    def check_evictions(self):
+        """k8s: нові виселені поди (status.reason=Evicted) -> лист-тривога. Перевіряє не частіше раз на 2 хв."""
+        if not (shutil.which("k3s") or shutil.which("kubectl")) or time.time() - getattr(self, "_evict_ts", 0) < 120:
+            return
+        self._evict_ts = time.time()
+        kc = ["k3s", "kubectl"] if shutil.which("k3s") else ["kubectl"]
+        rc, out = run(kc + ["get", "pods", "-A", "-o", "json"], timeout=30)
+        try:
+            pods = json.loads(out)["items"] if rc == 0 else []
+        except ValueError:
+            return
+        st = self.state
+        seen = set(st.get("evicted_seen", []))
+        new = [p for p in pods if p.get("status", {}).get("reason") == "Evicted" and p["metadata"]["uid"] not in seen]
+        if not new:
+            return
+        first_run = not st.get("evicted_seen") and not st.get("evict_last")
+        st["evicted_seen"] = (st.get("evicted_seen", []) + [p["metadata"]["uid"] for p in new])[-3000:]
+        if first_run:                                       # старі виселення, що були до запуску демона - не тривога
+            self.save()
+            return
+        st["evict_last"] = time.time()
+        self.save()
+        rc, nodes = run(kc + ["get", "nodes", "-o", "json"], timeout=30)
+        press = []
+        try:
+            for n in json.loads(nodes)["items"] if rc == 0 else []:
+                press += [f"{n['metadata']['name']}: {c['type']}" for c in n["status"].get("conditions", [])
+                          if c["type"].endswith("Pressure") and c["status"] == "True"]
+        except (ValueError, KeyError):
+            pass
+        d = self.disk()
+        rows = collections_counter(f"{p['metadata']['namespace']}/{p['metadata'].get('ownerReferences', [{}])[0].get('name', p['metadata']['name'])}"
+                                   for p in new)
+        why = next((p["status"].get("message", "") for p in new if p["status"].get("message")), "")
+        st_txt = (f"Що я роблю: прибирань поспіль без результату - {st.get('cleanups_low', 0)}"
+                  + (f"; заплановано збільшення диска: +{st['pending']['disk_gb']['step']} ГБ"
+                     if "disk_gb" in st["pending"] else
+                     f"; після {self.cfg['disk_grow_after_cleanups']} докуплю {self.cfg['disk_grow_pct']}% диска"
+                     if st.get("cleanups_low", 0) <= self.cfg["disk_grow_after_cleanups"] else
+                     "; збільшення диска НЕ заплановано (стеля витрат, hold або API - див. vm-guardian status)") + ".\n")
+        if self.cfg["dry_run"]:
+            return
+        self.mail(f"ТРИВОГА: k8s виселяє поди ({len(new)})",
+                  f"Kubernetes виселив {len(new)} под(ів) - сервіси в них зупинені або перезапускаються:\n"
+                  + "".join(f"  {c} x {name}\n" for name, c in rows.most_common(15))
+                  + (f"\nПричина (kubelet): {why}\n" if why else "")
+                  + (f"Тиск на вузлі: {', '.join(press)}\n" if press else "")
+                  + f"\nДиск {self.cfg['disk_mount']}: зайнято {d['used_pct']:.0f}%, вільно {fmt_size(d['free'])}.\n{st_txt}",
+                  key="k8s-evict", cooldown_h=self.cfg["evict_alert_cooldown_h"])
 
     def diagnose_disk(self):
         """п.2: чому не вистачає диска і що з цим робити."""
@@ -1546,10 +1618,9 @@ class Guardian:
                       "".join(f"  {fmt_size(s):>10}  {p}\n" for p, s in hints))
         after = f"Після цього: зайнято {d1['used_pct']:.0f}%, вільно {fmt_size(d1['free'])}.\n"
         details = f"{done}{after}\n{where or 'Помітного росту тек не знайшов.'}"
+        self.last_disk_details = details
         if not self.disk_low(d1):
-            if actions and not cfg["dry_run"]:
-                self.mail("Диск закінчувався — підчистив сам", f"{head}\n\n{details}")   # звіт про зроблене не глушимо
-            return details
+            return details                                  # прибрав досить - мовчимо
         # місця все ще мало: чи це дані, під які власник дозволив докуповувати диск?
         allowed = [(p, g, s) for p, g, s in top if self.is_growable(p)]
         weight = lambda rows: sum((g if g is not None else s) for p, g, s in rows)
@@ -1560,14 +1631,10 @@ class Guardian:
                 log("dry_run: would request +disk\n" + reason)
             else:
                 self.request_resize("disk_gb", cfg["disk_step_gb"], reason, details)
-        elif not cfg["dry_run"]:
-            who = "\n".join(f"  {p}\n      -> {self.owner_of(p, inv)}" for p, g, s in top[:3]) or "  не визначив"
-            hint = (f"\nЯкщо це нормальний ріст даних і під нього можна докуповувати диск автоматично:\n"
-                    f"  vm-guardian allow-growth '{top[0][0]}'\n" if top else "")
-            self.mail("Не вистачає диска: росте те, під що диск автоматично не докуповується",
-                      f"{head}\n\nНайбільше росте:\n{who}\n\nДиск автоматично НЕ збільшую - цих даних немає в списку дозволених "
-                      f"({', '.join(cfg['grow_paths']) or 'список порожній'}).{hint}\n{details}",
-                      key="disk-other")
+        else:
+            # листа не шлемо: якщо прибирання не допоможе, після disk_grow_after_cleanups спроб диск докупиться
+            # (у листі про це буде і цей звіт), а виселення подів має окремий лист
+            log("disk low, growth is not in grow_paths; top: " + "; ".join(p for p, g, s in top[:3]))
         return details
 
     def set_grow_paths(self, paths):
@@ -1631,9 +1698,11 @@ class Guardian:
             return
         if now - (st["du"][-1]["ts"] if st["du"] else 0) > cfg["du_interval_h"] * 3600:
             self.du_snapshot()
+        self.check_evictions()
         if self.disk_low():
             d = self.disk()
             critical = d["free"] < cfg["disk_critical_free_pct"] / 100 * d["total"]
+            cleaned = True
             if now - st["last_diag"] > cfg["disk_diag_cooldown_h"] * 3600 and "disk_gb" not in st["pending"]:
                 st["last_diag"] = st["last_cleanup"] = now
                 self.save()
@@ -1644,6 +1713,15 @@ class Guardian:
                 st["last_cleanup"] = now
                 self.save()
                 self.quick_cleanup(critical)
+            else:
+                cleaned = False
+            if cleaned and self.disk_low():
+                st["cleanups_low"] = st.get("cleanups_low", 0) + 1
+                self.save()
+                self.grow_after_cleanups()
+        elif st.get("cleanups_low"):
+            st["cleanups_low"] = 0
+            self.save()
         mem = self.window("mem_avail_pct", cfg["mem_window_min"])
         psi = self.window("mem_psi", cfg["mem_window_min"])
         why = None
