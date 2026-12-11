@@ -29,8 +29,11 @@ window, or for the spending ceiling, because cleaning buys nothing. Logs of know
 less than 5% of the disk is free.
 
 If space is still short after more than 5 cleanups in a row (`disk_grow_after_cleanups`), the disk is increased by
-10% (`disk_grow_pct`, rounded up to a whole GB) whatever is growing, through the same path as other increases: the
-spending ceiling, `hold` and the night window apply. A queued increase is normally dropped if space was freed before
+10% (`disk_grow_pct`, rounded up to a whole GB) whatever is growing, through the same path as other increases: `hold`
+and the night window apply. If the increase does not fit under the spending ceiling (or automatic increases were
+stopped by it), the ceiling and the warning threshold are raised by 10 EUR (`ceiling_raise_eur`, as many steps as
+needed, at most once a day) and written to the config; the e-mail about the planned increase says so. Set
+`ceiling_raise_eur` to 0 to stop at the ceiling instead. A queued increase is normally dropped if space was freed before
 the night window, but not when Kubernetes evicted pods in the last 24 hours: kubelet then frees space itself by
 deleting the images of the evicted pods, and the pods pull them again.
 

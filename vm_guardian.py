@@ -69,7 +69,10 @@ DEFAULTS = {
     "disk_cleanup_cooldown_min": 15,        # самостійне прибирання при нестачі диска - не частіше; не залежить від
                                             #    кулдауну діагностики/листів і від стелі витрат (нічого не купує)
     "disk_grow_after_cleanups": 5,          # більше стількох прибирань поспіль, а місця все одно мало -
-    "disk_grow_pct": 10,                    #    докупити диск на стільки % (будь-які дані; стеля витрат діє)
+    "disk_grow_pct": 10,                    #    докупити диск на стільки % (будь-які дані)...
+    "ceiling_raise_eur": 10,                #    ...а якщо не влазить у стелю витрат - підняти стелю й поріг
+                                            #    попередження на стільки EUR (не частіше раз на добу) і написати
+                                            #    листа; 0 - не піднімати, зупинитись як раніше
     "evict_alert_cooldown_h": 1,            # лист про виселення подів k8s - не частіше
     "disk_critical_free_pct": 7,            # вільно менше цього % - аварія: прибирання раз на 2 хв і терміновий лист
                                             #    (kubelet k3s за замовчуванням виселяє поди при < 5% вільного)
@@ -564,9 +567,43 @@ class Guardian:
 
     # ---------- resize: plan (now) -> execute (quiet hour) -> verify (after reboot)
 
-    def request_resize(self, kind, step, reason, details=""):
-        """Перевіряє вартість/можливість/бюджет і ставить збільшення в чергу на тиху годину."""
+    def raise_ceiling(self, need_eur):
+        """Піднімає stop_eur і warn_eur кроками ceiling_raise_eur, поки need_eur не влізе. Записує в конфіг.
+        Повертає текст для листа або None, якщо піднімати не можна."""
+        st, cfg = self.state, self.cfg
+        step = float(cfg.get("ceiling_raise_eur") or 0)
+        if step <= 0 or time.time() - st.get("ceiling_raised_ts", 0) < 86400:
+            return None
+        old_stop = float(cfg["stop_eur"])
+        old_warn = float(cfg["warn_eur"]) if cfg["warn_eur"] is not None else None
+        n = max(1, -(-(need_eur - old_stop) // step))
+        new_stop = round(old_stop + n * step, 2)
+        new_warn = round(old_warn + n * step, 2) if old_warn is not None else None
+        conf = {}
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH) as f:
+                conf = json.load(f)
+        conf["stop_eur"] = cfg["stop_eur"] = new_stop
+        if new_warn is not None:
+            conf["warn_eur"] = cfg["warn_eur"] = new_warn
+        with open(CONFIG_PATH + ".tmp", "w") as f:
+            json.dump(conf, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(CONFIG_PATH + ".tmp", 0o600)
+        os.replace(CONFIG_PATH + ".tmp", CONFIG_PATH)
+        st["ceiling_raised_ts"] = time.time()
+        st["halted"], st["halt_reason"] = False, ""
+        self.save()
+        log(f"ceiling raised: stop {old_stop} -> {new_stop}, warn {old_warn} -> {new_warn}")
+        return (f"Стелю витрат піднято: {old_stop:.2f} -> {new_stop:.2f} EUR/міс"
+                + (f", поріг попередження {old_warn:.2f} -> {new_warn:.2f}" if new_warn is not None else "")
+                + f" (крок {step:g} EUR, не частіше раз на добу; вимкнути: ceiling_raise_eur = 0).\n")
+
+    def request_resize(self, kind, step, reason, details="", auto_ceiling=False):
+        """Перевіряє вартість/можливість/бюджет і ставить збільшення в чергу на тиху годину.
+        auto_ceiling: якщо не влазить у стелю (або автозбільшення зупинено) - підняти стелю, а не зупинятись."""
         st = self.state
+        raised = ""
         if kind in st["pending"] or st["in_progress"]:
             return
         try:
@@ -586,7 +623,7 @@ class Guardian:
             self.mail(f"Не вистачає ресурсу: {KIND_UA[kind]} — потрібен ручний апгрейд",
                       f"{reason}\n\n{self.manual_upgrade_text(info)}\n{details}", key=f"manual-{kind}")
             return
-        if st["halted"]:
+        if st["halted"] and not auto_ceiling:
             self.mail(f"Потрібно більше: {KIND_UA[kind]}, але автозбільшення ЗУПИНЕНО",
                       f"{reason}\n\nАвтоматичне додавання ресурсів зупинено через ліміт витрат "
                       f"({st.get('halt_reason', '')}).\nРозберись вручну, куди поділись ресурси, і після цього "
@@ -621,7 +658,15 @@ class Guardian:
                       f"{reason}\n\nПотрібно {change}, але перевірка через API каже, що це неможливо:\n  {why}\n\n"
                       f"{cost_txt}\n{details}", key=f"infeasible-{kind}")
             return
-        # п.8: жорстка стеля на загальні місячні витрати
+        # п.8: жорстка стеля на загальні місячні витрати; для диска після марних прибирань - піднімаємо її
+        if auto_ceiling and (after > ceiling + 1e-9 or st["halted"]):
+            raised = self.raise_ceiling(after) or ""
+            if raised:
+                ceiling = float(self.cfg["stop_eur"])
+                warn = float(self.cfg["warn_eur"]) if self.cfg["warn_eur"] is not None else ceiling
+            elif st["halted"]:                              # сьогодні вже піднімали - чекаємо
+                log(f"{kind}: autoscaling halted, ceiling already raised in the last 24h")
+                return
         if after > ceiling + 1e-9:
             st["halted"] = True
             st["halt_reason"] = (f"витрати {cost:.2f} EUR/міс, після збільшення було б {after:.2f} - "
@@ -639,8 +684,9 @@ class Guardian:
         warn_txt = (f"\n!!! УВАГА: після збільшення місячні витрати на VM перевищать {warn:.2f} EUR "
                     f"({after:.2f} EUR).\n" if after > warn else "")
         warn_txt += f"\nСтеля, після якої я зупинюсь: {ceiling:.2f} EUR/міс. {self.headroom(info['prices'], ceiling - after)}\n"
-        self.mail(f"Заплановано збільшення: {change}" + (f" — витрати > {warn:.2f} EUR" if after > warn else ""),
-                  f"{reason}\n\nЗбільшу {change} через Fiberax API. Перевірка API: збільшення можливе.\n"
+        self.mail(f"Заплановано збільшення: {change}" + (" — стелю витрат піднято" if raised else "")
+                  + (f" — витрати > {warn:.2f} EUR" if after > warn else ""),
+                  f"{reason}\n\n{raised}Збільшу {change} через Fiberax API. Перевірка API: збільшення можливе.\n"
                   f"Це перезавантаження VM, тому виконаю о {hour:02d}:00 UTC ({why_hour}).\n\n"
                   f"{cost_txt}{warn_txt}\n{details}")
 
@@ -1503,7 +1549,7 @@ class Guardian:
         if cfg["dry_run"]:
             log("dry_run: would request +disk\n" + reason)
             return
-        self.request_resize("disk_gb", step, reason, getattr(self, "last_disk_details", "") or "")
+        self.request_resize("disk_gb", step, reason, getattr(self, "last_disk_details", "") or "", auto_ceiling=True)
 
     def check_evictions(self):
         """k8s: нові виселені поди (status.reason=Evicted) -> лист-тривога. Перевіряє не частіше раз на 2 хв."""
