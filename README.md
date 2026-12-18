@@ -14,16 +14,53 @@ A single Python 3 file using only the standard library. Runs as a systemd servic
    right away;
 2. caches are cleaned: journald, apt/dnf, Docker build cache and untagged images, the Nextcloud trash bin and
    old versions (by Nextcloud's own retention policy), plus cache directories found by their signature
-   (`cache`, `.cache`, `tmp`, `CACHEDIR.TAG`) — only files nobody has touched for more than 30 days;
+   (`cache`, `.cache`, `tmp`, `CACHEDIR.TAG`) — only files nobody has touched for more than 30 days; old versions of
+   programs that keep every update next to the previous ones (Claude Code, VS Code Server, Cursor Server);
 3. if space is still short and data from the allowed list (`grow_paths`) has grown — an e-mail and +1 GB of disk;
-4. if something else is growing — an e-mail only: which directory, who owns it (container, pod, service,
-   process) and by how much it grew.
+4. if something else is growing — no e-mail and no increase yet; if cleaning keeps failing (more than 5 times in a
+   row), +10% of disk, and the e-mail about it says which directory grew, who owns it (container, pod, service,
+   process) and by how much.
+
+Growth is measured with `du` on the disk itself. Bind mounts of the same disk (Kubernetes pod volumes and
+`subPath`s, which show a PVC directory a second time) are skipped, so the same data is not counted twice.
+
+Steps 1–2 (rotating logs and cleaning caches) run every 15 minutes while space is short (`disk_cleanup_cooldown_min`).
+They do not wait for the 6-hour cooldown of the full diagnosis and its e-mail (`disk_diag_cooldown_h`), for the night
+window, or for the spending ceiling, because cleaning buys nothing. Logs of known software (the `logs` field in
+`apps.json`, e.g. `nextcloud.log`) go into logrotate from 50 MB (`app_log_big_mb`); other logs from 100 MB. Below 7% free
+(`disk_critical_free_pct`) the daemon cleans every 2 minutes: by default the k3s/Kubernetes kubelet evicts pods once
+less than 5% of the disk is free.
+
+If space is still short after more than 5 cleanups in a row (`disk_grow_after_cleanups`), the disk is increased by
+10% (`disk_grow_pct`, rounded up to a whole GB) whatever is growing, through the same path as other increases: `hold`
+and the night window apply. If the increase does not fit under the spending ceiling (or automatic increases were
+stopped by it), the ceiling and the warning threshold are raised by 10 EUR (`ceiling_raise_eur`, as many steps as
+needed, at most once a day) and written to the config; the e-mail about the planned increase says so. Set
+`ceiling_raise_eur` to 0 to stop at the ceiling instead. A queued increase is normally dropped if space was freed before
+the night window, but not when Kubernetes evicted pods in the last 24 hours: kubelet then frees space itself by
+deleting the images of the evicted pods, and the pods pull them again.
+
+E-mails: a successful cleanup is silent (journal only), and so is a disk that is short of space with nothing allowed
+to grow. On a machine with k3s/Kubernetes the alarm is evicted pods: as soon as new pods are evicted (checked every
+2 minutes) an e-mail lists them, the kubelet reason and node pressure, at most once an hour (`evict_alert_cooldown_h`).
+Without Kubernetes the alarm is the urgent e-mail below 7% free. E-mails about spending (planned, done, refused or
+stopped increases) are still sent.
+
+If the growing data belongs to software that can store it in S3 (Nextcloud, WordPress, Ghost, GitLab, Gitea, Plesk
+backups — the `s3` field in [`apps.json`](apps.json)), the e-mail recommends moving it to S3-compatible object
+storage, with how to switch it on and how to migrate existing data. The reason: on Fiberax a server disk can only
+grow, so every gigabyte bought stays on the bill even after the data is gone.
 
 **Memory** → +1 GB if, over 15 minutes, less than 10% is available on average, or memory pressure (PSI) is above
 10%, or the kernel killed a process because the whole machine ran out of memory. If a process was killed because
 its own container limit was hit, only an e-mail is sent; VM memory is not increased.
 
 **CPU** → +1 core if the average load over 30 minutes is above 85%.
+
+If memory or CPU stays short without a break for more than 5 windows (`short_grow_after_windows`: 75 minutes for
+memory, 150 for CPU), the step becomes 10% of the current size (`short_grow_pct`, rounded up to a whole GB or core,
+never less than the normal step), and an increase that does not fit under the spending ceiling raises the ceiling
+the same way as for the disk (`ceiling_raise_eur`). The count starts again after every increase.
 
 **Money.** Before every increase the daemon calculates the monthly cost of the VM (assuming it is never powered
 off) before and after the change, checks through the API that the increase is possible, and compares it with the
@@ -130,6 +167,15 @@ to fetch again — add it to `cache_exclude`:
 The exclusion covers the directory itself and everything inside it. After changing the config:
 `systemctl restart vm-guardian`.
 
+Old versions of programs listed in `old_versions` (Claude Code in `~/.local/share/claude/versions`, VS Code Server
+and Cursor Server in `~/.vscode-server` / `~/.cursor-server`, for root and every user in `/home`) are removed whole.
+What stays: the newest `old_versions_keep` (1) by modification time, anything newer than a day (an update may still
+be in progress), any version a running process uses (its executable, a mapped file or its working directory) and any
+version a symlink in a `bin` directory points to. A version that is still running is removed by a later cleanup,
+after the process exits. To add a program, set `old_versions` in the config to the default list plus an entry like
+`{"name": "...", "dirs": ["/root/.example/versions"]}` (the config value replaces the default list);
+`vm-guardian diagnose` lists what would be removed.
+
 ## What it does not do
 
 - it does not delete anything inside container volumes, `/var/lib` or system directories;
@@ -217,6 +263,15 @@ The daemon has been running on a Nextcloud VM (Debian 13, Cluster Server, Docker
 - Memory and swap ran out while the services were restart-looping, so the daemon queued +1 GB of memory. It was
   cancelled with `vm-guardian hold memory_mb`; memory is being observed on this VM for now.
 - The night after the cleanup, the daemon cancelled its own queued disk increase because space had been freed.
+
+### Production VM `nc.u-ai.cloud`, 28 Oct 2026
+
+- **Disk at 99% again, autoscaling stopped by the spending ceiling.** Nextcloud user data (23.9 GB, 35k files)
+  was moved by hand to Fiberax Object Storage as Nextcloud's primary storage; disk usage dropped from 97% to 59%.
+  The 62 GB disk stays, because the API only grows disks — the two gigabytes the daemon bought on 14 Oct are
+  permanent. This is why the disk e-mail now recommends S3 for software that supports it (`s3` in `apps.json`).
+- Cores and memory were then reduced through the API (9 → 4 cores, 12 → 8 GB; one restart). The daemon does not
+  reduce resources itself.
 
 ## Further plans
 

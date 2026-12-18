@@ -1,5 +1,5 @@
 {
- "_comment": "Профілі софту з маркетплейсу Fiberax для vm-guardian. Програма розпізнається на машині за ознаками з detect (будь-яка з них), а не за назвою образу. data - дані, під які доречно докуповувати диск; logs - логи, які треба ротувати; caches - теки, де можна видаляти файли, старші за max_age_days; backups - власні бекапи програми (лише показуються в листі); cleanup - штатні безпечні команди очищення; advice - підказка власнику, коли програма росте.",
+ "_comment": "Профілі софту з маркетплейсу Fiberax для vm-guardian. Програма розпізнається на машині за ознаками з detect (будь-яка з них), а не за назвою образу. data - дані, під які доречно докуповувати диск; logs - логи, які треба ротувати; caches - теки, де можна видаляти файли, старші за max_age_days; backups - власні бекапи програми (лише показуються в листі); cleanup - штатні безпечні команди очищення; advice - підказка власнику, коли програма росте. s3 - що з даних програми можна тримати в S3-сумісному сховищі замість диска (what), як це ввімкнути (how), як перенести наявні дані (migrate), документація (docs); показується як рекомендація, коли ці дані ростуть.",
  "apps": [
   {
    "id": "wordpress",
@@ -181,7 +181,12 @@
     }
    ],
    "container_data": true,
-   "advice": "Найчастіше ростуть wp-content/uploads (медіа), бекапи плагінів усередині wp-content і таблиці БД (wp_options, для WooCommerce - wp_actionscheduler_*, сесії). wp-content/debug.log вмикається WP_DEBUG_LOG - вимкни, якщо не потрібен."
+   "advice": "Найчастіше ростуть wp-content/uploads (медіа), бекапи плагінів усередині wp-content і таблиці БД (wp_options, для WooCommerce - wp_actionscheduler_*, сесії). wp-content/debug.log вмикається WP_DEBUG_LOG - вимкни, якщо не потрібен.",
+   "s3": {
+    "what": "медіатека (wp-content/uploads) - зазвичай основна частина росту.",
+    "how": "плагін вивантаження медіа в S3 із підтримкою власного endpoint (S3-сумісного сховища); посилання на файли переписуються на bucket або CDN.",
+    "migrate": "плагіни такого типу вміють перенести вже завантажені файли пакетно; після перевірки локальні копії можна видалити з налаштувань плагіна."
+   }
   },
   {
    "id": "nextcloud",
@@ -299,7 +304,13 @@
     }
    ],
    "container_data": true,
-   "advice": "Ростуть файли користувачів, їхні версії та кошик, прев'ю (appdata_*/preview). Кошик і версії я підчищаю лише за правилами самого Nextcloud (trashbin_retention_obligation, versions_retention_obligation в config.php)."
+   "advice": "Ростуть файли користувачів, їхні версії та кошик, прев'ю (appdata_*/preview). Кошик і версії я підчищаю лише за правилами самого Nextcloud (trashbin_retention_obligation, versions_retention_obligation в config.php).",
+   "s3": {
+    "what": "основне сховище файлів (primary object storage): усі файли користувачів, версії, кошик і прев'ю йдуть у bucket, на диску лишаються лише код і логи.",
+    "how": "блок 'objectstore' з класом \\OC\\Files\\ObjectStore\\S3 у config.php (bucket, hostname, key, secret, use_path_style). Простіший варіант без переїзду - застосунок External storage (files_external) з S3-теками для нових даних.",
+    "migrate": "штатного переносу немає: файли треба вивантажити в bucket під ключами urn:oid:<fileid> і перейменувати сховища в oc_storages (home:: -> object::user:, local:: -> object::store:), у режимі обслуговування. Перед цим occ files:scan --all.",
+    "docs": "https://docs.nextcloud.com/server/latest/admin_manual/configuration_files/primary_storage.html"
+   }
   },
   {
    "id": "ghost",
@@ -337,7 +348,12 @@
    "backups": [],
    "cleanup": [],
    "container_data": true,
-   "advice": "Ростуть content/images і content/media. Логи Ghost лежать у content/logs."
+   "advice": "Ростуть content/images і content/media. Логи Ghost лежать у content/logs.",
+   "s3": {
+    "what": "зображення й медіа (content/images, content/media).",
+    "how": "storage adapter для S3 (content/adapters/storage) і блок storage у config.production.json.",
+    "migrate": "адаптер діє лише на нові файли; наявні треба скопіювати в bucket з тими самими шляхами."
+   }
   },
   {
    "id": "prestashop",
@@ -687,7 +703,13 @@
    ],
    "cleanup": [],
    "container_data": true,
-   "advice": "Ростуть репозиторії (git-data), артефакти CI та LFS (gitlab-rails/shared), реєстр контейнерів і бекапи (/var/opt/gitlab/backups - задай gitlab_rails['backup_keep_time']). Артефакти обмежуються терміном зберігання в налаштуваннях CI/CD; реєстр - політиками очищення."
+   "advice": "Ростуть репозиторії (git-data), артефакти CI та LFS (gitlab-rails/shared), реєстр контейнерів і бекапи (/var/opt/gitlab/backups - задай gitlab_rails['backup_keep_time']). Артефакти обмежуються терміном зберігання в налаштуваннях CI/CD; реєстр - політиками очищення.",
+   "s3": {
+    "what": "артефакти CI, LFS, вкладення (uploads), пакети, dependency proxy, Terraform state, Pages, а також реєстр контейнерів і бекапи. Репозиторії (git-data) лишаються на диску.",
+    "how": "consolidated object storage у gitlab.rb (gitlab_rails['object_store'] з connection і bucket для кожного типу), окремо registry['storage'] і gitlab_rails['backup_upload_connection']; потім gitlab-ctl reconfigure.",
+    "migrate": "штатні rake-задачі: gitlab-rake gitlab:artifacts:migrate, gitlab:lfs:migrate, gitlab:uploads:migrate:all, gitlab:packages:migrate тощо.",
+    "docs": "https://docs.gitlab.com/administration/object_storage/"
+   }
   },
   {
    "id": "gitea",
@@ -726,7 +748,13 @@
    ],
    "cleanup": [],
    "container_data": true,
-   "advice": "Ростуть репозиторії, LFS, вкладення, пакети й артефакти Actions. Старі архіви репозиторіїв і артефакти чистяться cron-завданнями Gitea (Site Administration -> Maintenance)."
+   "advice": "Ростуть репозиторії, LFS, вкладення, пакети й артефакти Actions. Старі архіви репозиторіїв і артефакти чистяться cron-завданнями Gitea (Site Administration -> Maintenance).",
+   "s3": {
+    "what": "LFS, вкладення, аватари, пакети, артефакти Actions. Репозиторії лишаються на диску.",
+    "how": "секція [storage] (або окремі [storage.lfs], [storage.attachments] ...) з STORAGE_TYPE = minio, MINIO_ENDPOINT, MINIO_BUCKET, ключами і MINIO_USE_SSL = true в app.ini.",
+    "migrate": "штатна команда gitea migrate-storage --type <lfs|attachments|packages|actions-artifacts|...> --storage minio ...",
+    "docs": "https://docs.gitea.com/administration/config-cheat-sheet#storage-storage"
+   }
   },
   {
    "id": "nodejs",
@@ -1099,7 +1127,12 @@
    ],
    "cleanup": [],
    "container_data": false,
-   "advice": "Ростуть сайти клієнтів (/var/www/vhosts, зокрема їхні логи в vhosts/system/*/logs - ротація задається в Plesk для кожного домену), пошта (/var/qmail/mailnames) і бекапи (/var/lib/psa/dumps - обмеж кількість копій у Backup Manager). Подивитись розподіл: plesk bin diskspace або розширення Diskspace Usage Viewer."
+   "advice": "Ростуть сайти клієнтів (/var/www/vhosts, зокрема їхні логи в vhosts/system/*/logs - ротація задається в Plesk для кожного домену), пошта (/var/qmail/mailnames) і бекапи (/var/lib/psa/dumps - обмеж кількість копій у Backup Manager). Подивитись розподіл: plesk bin diskspace або розширення Diskspace Usage Viewer.",
+   "s3": {
+    "what": "бекапи (/var/lib/psa/dumps) - їх можна тримати в S3 замість локального диска.",
+    "how": "віддалене сховище S3 у Backup Manager (розширення для S3-сумісного сховища з власним endpoint), локальних копій лишити 1-2 або жодної.",
+    "migrate": "старі локальні бекапи після першого успішного бекапу в S3 видаляються в Backup Manager."
+   }
   },
   {
    "id": "aapanel",

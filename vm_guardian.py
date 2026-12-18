@@ -38,7 +38,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections import deque
+from collections import Counter as collections_counter, deque
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
@@ -65,7 +65,17 @@ DEFAULTS = {
     "disk_used_pct": 85,                    # "не вистачає диска": зайнято >= цього...
     "disk_min_free_gb": 6,                  # ...або вільно менше цього
     "disk_step_gb": 1,
-    "disk_diag_cooldown_h": 6,
+    "disk_diag_cooldown_h": 6,              # повна діагностика (du, лист "що росте") не частіше
+    "disk_cleanup_cooldown_min": 15,        # самостійне прибирання при нестачі диска - не частіше; не залежить від
+                                            #    кулдауну діагностики/листів і від стелі витрат (нічого не купує)
+    "disk_grow_after_cleanups": 5,          # більше стількох прибирань поспіль, а місця все одно мало -
+    "disk_grow_pct": 10,                    #    докупити диск на стільки % (будь-які дані)...
+    "ceiling_raise_eur": 10,                #    ...а якщо не влазить у стелю витрат - підняти стелю й поріг
+                                            #    попередження на стільки EUR (не частіше раз на добу) і написати
+                                            #    листа; 0 - не піднімати, зупинитись як раніше
+    "evict_alert_cooldown_h": 1,            # лист про виселення подів k8s - не частіше
+    "disk_critical_free_pct": 7,            # вільно менше цього % - аварія: прибирання раз на 2 хв і терміновий лист
+                                            #    (kubelet k3s за замовчуванням виселяє поди при < 5% вільного)
     "mem_avail_pct": 10,                    # середній MemAvailable за вікно нижче цього
     "mem_psi_pct": 10,                      # ...або тиск пам'яті (PSI some) у середньому вище цього:
                                             #    процеси стільки % часу чекали на пам'ять (своп, витіснення кешу)
@@ -74,6 +84,9 @@ DEFAULTS = {
     "cpu_busy_pct": 85,                     # середнє завантаження CPU за вікно вище цього
     "cpu_window_min": 30,
     "cpu_step": 1,
+    "short_grow_after_windows": 5,          # пам'яті/CPU не вистачає безперервно довше за стільки вікон (mem_window_min /
+    "short_grow_pct": 10,                   #    cpu_window_min) - додати стільки % (не менше кроку) і, якщо не влазить
+                                            #    у стелю, підняти її так само, як для диска (ceiling_raise_eur)
     # бюджет
     # бюджет - задається через `vm-guardian setup`, бо залежить від ціни конкретної VM
     "baseline_eur": None,                   # місячна вартість VM на момент setup
@@ -87,6 +100,7 @@ DEFAULTS = {
     "quiet_hour_utc": None,                 # число -> примусово, None -> з метрик API
     # логи
     "log_big_mb": 100,
+    "app_log_big_mb": 50,                   # логи відомого софту (apps.json "logs") беремо в logrotate вже з цього розміру
     "log_roots": ["/var/log", "/root", "/home/*", "/opt", "/srv", "/var/www", "/usr/local", "/data"],
     "log_volume_depth": 3,                  # наскільки глибоко шукати *.log у томах контейнерів
     "log_extra_globs": ["/var/lib/docker/containers/*/*-json.log"],
@@ -100,6 +114,16 @@ DEFAULTS = {
     "cache_max_age_days": 30,
     "cache_min_mb": 200,
     "journal_max_mb": 300,
+    # програми, що кладуть кожну версію окремим файлом/текою поруч зі старими: лишаємо old_versions_keep
+    # найновіших, а також ті, що запущені або на які веде посилання з bin; решту видаляємо
+    "old_versions": [
+        {"name": "Claude Code", "dirs": ["/root/.local/share/claude/versions", "/home/*/.local/share/claude/versions"]},
+        {"name": "VS Code Server", "dirs": ["/root/.vscode-server/bin", "/home/*/.vscode-server/bin",
+                                            "/root/.vscode-server/cli/servers", "/home/*/.vscode-server/cli/servers"]},
+        {"name": "Cursor Server", "dirs": ["/root/.cursor-server/bin", "/home/*/.cursor-server/bin",
+                                           "/root/.cursor-server/cli/servers", "/home/*/.cursor-server/cli/servers"]},
+    ],
+    "old_versions_keep": 1,
     # дані, під які можна автоматично докуповувати диск (glob); задає власник у setup / allow-growth
     "grow_paths": [],
     "hold": [],                             # види ресурсів (disk_gb, memory_mb, cores), які лише спостерігаємо: лист без збільшення
@@ -237,7 +261,8 @@ class Guardian:
         except (OSError, ValueError, KeyError) as e:
             log(f"профілі софту не завантажено ({apps_file}): {e}")
         self.state = {"mail_sent": {}, "du": [], "pending": {}, "in_progress": None,
-                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0}
+                      "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0, "last_cleanup": 0,
+                      "cleanups_low": 0, "evicted_seen": [], "evict_last": 0}
         try:
             with open(self.cfg["state_file"]) as f:
                 self.state.update(json.load(f))
@@ -260,13 +285,13 @@ class Guardian:
             os.fsync(f.fileno())
         os.replace(tmp, path)
 
-    def mail(self, subject, body, key=None):
-        """Лист на mail_to. key задає антиспам: той самий key не частіше mail_cooldown_h."""
+    def mail(self, subject, body, key=None, cooldown_h=None):
+        """Лист на mail_to. key задає антиспам: той самий key не частіше mail_cooldown_h (або cooldown_h)."""
         now = time.time()
         if not self.cfg["mail_to"]:
             log(f"mail_to не задано (vm-guardian setup), лист не надіслано: {subject}")
             return False
-        if key and now - self.state["mail_sent"].get(key, 0) < self.cfg["mail_cooldown_h"] * 3600:
+        if key and now - self.state["mail_sent"].get(key, 0) < (cooldown_h or self.cfg["mail_cooldown_h"]) * 3600:
             log(f"mail suppressed (cooldown) [{key}] {subject}")
             return False
         host = socket.gethostname()
@@ -545,9 +570,43 @@ class Guardian:
 
     # ---------- resize: plan (now) -> execute (quiet hour) -> verify (after reboot)
 
-    def request_resize(self, kind, step, reason, details=""):
-        """Перевіряє вартість/можливість/бюджет і ставить збільшення в чергу на тиху годину."""
+    def raise_ceiling(self, need_eur):
+        """Піднімає stop_eur і warn_eur кроками ceiling_raise_eur, поки need_eur не влізе. Записує в конфіг.
+        Повертає текст для листа або None, якщо піднімати не можна."""
+        st, cfg = self.state, self.cfg
+        step = float(cfg.get("ceiling_raise_eur") or 0)
+        if step <= 0 or time.time() - st.get("ceiling_raised_ts", 0) < 86400:
+            return None
+        old_stop = float(cfg["stop_eur"])
+        old_warn = float(cfg["warn_eur"]) if cfg["warn_eur"] is not None else None
+        n = max(1, -(-(need_eur - old_stop) // step))
+        new_stop = round(old_stop + n * step, 2)
+        new_warn = round(old_warn + n * step, 2) if old_warn is not None else None
+        conf = {}
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH) as f:
+                conf = json.load(f)
+        conf["stop_eur"] = cfg["stop_eur"] = new_stop
+        if new_warn is not None:
+            conf["warn_eur"] = cfg["warn_eur"] = new_warn
+        with open(CONFIG_PATH + ".tmp", "w") as f:
+            json.dump(conf, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(CONFIG_PATH + ".tmp", 0o600)
+        os.replace(CONFIG_PATH + ".tmp", CONFIG_PATH)
+        st["ceiling_raised_ts"] = time.time()
+        st["halted"], st["halt_reason"] = False, ""
+        self.save()
+        log(f"ceiling raised: stop {old_stop} -> {new_stop}, warn {old_warn} -> {new_warn}")
+        return (f"Стелю витрат піднято: {old_stop:.2f} -> {new_stop:.2f} EUR/міс"
+                + (f", поріг попередження {old_warn:.2f} -> {new_warn:.2f}" if new_warn is not None else "")
+                + f" (крок {step:g} EUR, не частіше раз на добу; вимкнути: ceiling_raise_eur = 0).\n")
+
+    def request_resize(self, kind, step, reason, details="", auto_ceiling=False):
+        """Перевіряє вартість/можливість/бюджет і ставить збільшення в чергу на тиху годину.
+        auto_ceiling: якщо не влазить у стелю (або автозбільшення зупинено) - підняти стелю, а не зупинятись."""
         st = self.state
+        raised = ""
         if kind in st["pending"] or st["in_progress"]:
             return
         try:
@@ -567,7 +626,7 @@ class Guardian:
             self.mail(f"Не вистачає ресурсу: {KIND_UA[kind]} — потрібен ручний апгрейд",
                       f"{reason}\n\n{self.manual_upgrade_text(info)}\n{details}", key=f"manual-{kind}")
             return
-        if st["halted"]:
+        if st["halted"] and not auto_ceiling:
             self.mail(f"Потрібно більше: {KIND_UA[kind]}, але автозбільшення ЗУПИНЕНО",
                       f"{reason}\n\nАвтоматичне додавання ресурсів зупинено через ліміт витрат "
                       f"({st.get('halt_reason', '')}).\nРозберись вручну, куди поділись ресурси, і після цього "
@@ -602,7 +661,15 @@ class Guardian:
                       f"{reason}\n\nПотрібно {change}, але перевірка через API каже, що це неможливо:\n  {why}\n\n"
                       f"{cost_txt}\n{details}", key=f"infeasible-{kind}")
             return
-        # п.8: жорстка стеля на загальні місячні витрати
+        # п.8: жорстка стеля на загальні місячні витрати; для диска після марних прибирань - піднімаємо її
+        if auto_ceiling and (after > ceiling + 1e-9 or st["halted"]):
+            raised = self.raise_ceiling(after) or ""
+            if raised:
+                ceiling = float(self.cfg["stop_eur"])
+                warn = float(self.cfg["warn_eur"]) if self.cfg["warn_eur"] is not None else ceiling
+            elif st["halted"]:                              # сьогодні вже піднімали - чекаємо
+                log(f"{kind}: autoscaling halted, ceiling already raised in the last 24h")
+                return
         if after > ceiling + 1e-9:
             st["halted"] = True
             st["halt_reason"] = (f"витрати {cost:.2f} EUR/міс, після збільшення було б {after:.2f} - "
@@ -620,8 +687,9 @@ class Guardian:
         warn_txt = (f"\n!!! УВАГА: після збільшення місячні витрати на VM перевищать {warn:.2f} EUR "
                     f"({after:.2f} EUR).\n" if after > warn else "")
         warn_txt += f"\nСтеля, після якої я зупинюсь: {ceiling:.2f} EUR/міс. {self.headroom(info['prices'], ceiling - after)}\n"
-        self.mail(f"Заплановано збільшення: {change}" + (f" — витрати > {warn:.2f} EUR" if after > warn else ""),
-                  f"{reason}\n\nЗбільшу {change} через Fiberax API. Перевірка API: збільшення можливе.\n"
+        self.mail(f"Заплановано збільшення: {change}" + (" — стелю витрат піднято" if raised else "")
+                  + (f" — витрати > {warn:.2f} EUR" if after > warn else ""),
+                  f"{reason}\n\n{raised}Збільшу {change} через Fiberax API. Перевірка API: збільшення можливе.\n"
                   f"Це перезавантаження VM, тому виконаю о {hour:02d}:00 UTC ({why_hour}).\n\n"
                   f"{cost_txt}{warn_txt}\n{details}")
 
@@ -757,7 +825,7 @@ class Guardian:
         # місце могли звільнити вручну, поки чекали тихої години - тоді диск не докуповуємо
         # (пам'ять і CPU так не перевіряю: вночі навантаження завжди нижче, ніж тоді, коли його виміряли)
         p = st["pending"].get("disk_gb")
-        if p and not p.get("target") and not self.disk_low():
+        if p and not p.get("target") and not self.disk_low() and time.time() - st.get("evict_last", 0) > 86400:
             d = self.disk()
             del st["pending"]["disk_gb"]
             self.save()
@@ -888,20 +956,44 @@ class Guardian:
                       f"Зміни:\n{lines}\nПісля перезавантаження не бачу: {'; '.join(missing)}.\n{now_txt}{cost}"
                       "Перевір VM у панелі Fiberax (можливо, потрібен повний stop/start).")
         else:
-            self.mail("Ресурси збільшено" + (" (з перезавантаженням)" if ip["reboots"] else " (без перезавантаження)"),
+            # Fiberax може перезапустити VM і сам, без нашого reboot: дивимось на час завантаження
+            rebooted = ip["reboots"] or time.time() - float(open("/proc/uptime").read().split()[0]) > ip["ts"]
+            self.mail("Ресурси збільшено" + (" (з перезавантаженням)" if rebooted else " (без перезавантаження)"),
                       f"Зміни:\n{lines}\n{now_txt}{cost}"
                       f"Стеля автозбільшення: {self.cfg['stop_eur']} EUR/міс; "
                       f"усього я додав {self.state['added_eur']:.2f} EUR/міс.")
         self.state["in_progress"] = None
+        self.state.pop("short_since", None)                 # після збільшення рахуємо нестачу заново
         self.samples.clear()
         self.save()
 
     # ---------- disk diagnosis (п.2)
 
+    def bind_mounts(self):
+        """Точки монтування, що показують частину того самого диска ще раз (bind: томи подів k8s, subPath,
+        docker bind). du -x через них проходить і рахує ті самі дані двічі - їх виключаємо."""
+        mounts, dev = [], None
+        try:
+            with open("/proc/self/mountinfo") as f:
+                rows = [l.split(" - ")[0].split() for l in f]
+        except OSError:
+            return []
+        unesc = lambda x: re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1), 8)), x)
+        for r in rows:
+            if unesc(r[4]) == self.cfg["disk_mount"]:
+                dev = r[2]
+        root = self.cfg["disk_mount"].rstrip("/") + "/"
+        for r in rows:
+            mp = unesc(r[4])
+            if r[2] == dev and mp != self.cfg["disk_mount"] and mp.startswith(root):
+                mounts.append(mp)
+        return sorted(set(mounts))
+
     def du_snapshot(self):
         """Розміри тек (du -x, без інших ФС) глибиною du_depth; зберігаємо історію для пошуку росту."""
+        excl = [f"--exclude={glob.escape(m)}" for m in self.bind_mounts()]
         rc, out = run(["nice", "-n", "19", "ionice", "-c", "3", "du", "-xb", f"--max-depth={self.cfg['du_depth']}",
-                       self.cfg["disk_mount"]], timeout=1800)
+                       *excl, self.cfg["disk_mount"]], timeout=1800)
         sizes = {}
         for line in out.splitlines():
             p = line.split("\t", 1)
@@ -1184,15 +1276,20 @@ class Guardian:
         vols |= {src for src, _ in (inv or {}).get("mounts", []) if os.path.isdir(src) and src.count("/") >= 2}
         for v in vols:
             walk(v, self.cfg["log_volume_depth"], False)
-        for g in self.cfg["log_extra_globs"] + [g for hit in (inv or {}).get("apps", []) for g in hit["app"].get("logs", [])]:
+        for g in self.cfg["log_extra_globs"]:
             cand.update(glob.glob(g))
+        # логи відомого софту (напр. nextcloud.log) знаємо напевно - для них поріг нижчий
+        app_logs = {p for hit in (inv or {}).get("apps", []) for g in hit["app"].get("logs", []) for p in glob.glob(g)}
+        cand |= app_logs
+        app_big = min(big, self.cfg["app_log_big_mb"] * MB)
         found = []
         for p in cand:
             try:
                 st = os.lstat(p)
             except OSError:
                 continue
-            if os.path.isfile(p) and not os.path.islink(p) and st.st_blocks * 512 >= big and self.is_text_log(p):
+            if (os.path.isfile(p) and not os.path.islink(p)
+                    and st.st_blocks * 512 >= (app_big if p in app_logs else big) and self.is_text_log(p)):
                 found.append((p, st.st_blocks * 512, st))
         if not found:
             return []
@@ -1295,6 +1392,55 @@ class Guardian:
         found.update(known)                                 # профільні теки чистимо за їхнім власним віком
         return found
 
+    def old_versions(self):
+        """Старі версії програм з old_versions: [(назва, тека, [шляхи до видалення], байтів)].
+        Лишаємо old_versions_keep найновіших за mtime, свіжіші за добу (могло ще йти оновлення), запущені
+        (exe, змаплені файли, cwd будь-якого процесу) і ті, на які веде символьне посилання з bin."""
+        in_use = set()
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            for link in ("exe", "cwd"):
+                try:
+                    in_use.add(os.readlink(f"/proc/{pid}/{link}").removesuffix(" (deleted)"))
+                except OSError:
+                    pass
+            try:
+                with open(f"/proc/{pid}/maps") as f:
+                    for line in f:
+                        part = line.split(None, 5)
+                        if len(part) == 6 and part[5].startswith("/"):
+                            in_use.add(part[5].rstrip("\n").removesuffix(" (deleted)"))
+            except OSError:
+                pass
+        for b in ["/usr/local/bin", "/usr/bin", "/root/.local/bin", "/root/bin"] + glob.glob("/home/*/.local/bin"):
+            try:
+                for e in os.scandir(b):
+                    if e.is_symlink():
+                        in_use.add(os.path.realpath(e.path))
+            except OSError:
+                pass
+        keep_n, fresh = max(1, int(self.cfg["old_versions_keep"])), time.time() - 86400
+        out, seen = [], set()
+        for prog in self.cfg["old_versions"]:
+            for d in (p for g in prog["dirs"] for p in glob.glob(g)):
+                d = os.path.realpath(d)
+                if d in seen or not os.path.isdir(d):
+                    continue
+                seen.add(d)
+                try:
+                    vers = [(e.stat(follow_symlinks=False).st_mtime, e.path) for e in os.scandir(d)
+                            if not e.is_symlink() and not e.name.startswith(".")
+                            and not e.name.endswith((".json", ".lock", ".log", ".tmp", ".pid"))]
+                except OSError:
+                    continue
+                vers.sort(reverse=True)
+                drop = [p for i, (mt, p) in enumerate(vers)
+                        if i >= keep_n and mt < fresh and not any(self.inside(u, p) for u in in_use)]
+                if drop:
+                    rc, du = run(["du", "-scb"] + drop)
+                    size = int(du.split()[-2]) if rc == 0 and len(du.split()) >= 2 and du.split()[-2].isdigit() else 0
+                    out.append((prog["name"], d, drop, size))
+        return out
+
     def clean_caches(self, inv):
         """Чистить старе з кешів. Повертає рядки звіту."""
         report, dry = [], self.cfg["dry_run"]
@@ -1331,6 +1477,21 @@ class Guardian:
             for c in hit["app"].get("cleanup", []):
                 for name, cmd in self.cleanup_cmds(c, hit):
                     step(name, cmd)
+
+        def remove(paths):
+            for p in paths:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+            return f"{len(paths)} removed"
+
+        for name, d, drop, size in self.old_versions():
+            step(f"{name}: видалив старі версії ({', '.join(os.path.basename(p) for p in drop)}) у {d}",
+                 fn=lambda drop=drop: remove(drop))
         protected = tuple(CACHE_PROTECTED) + tuple(self.cfg["cache_exclude"])
 
         def purge(d, age):
@@ -1363,6 +1524,139 @@ class Guardian:
                 and CACHE_NAME.search(os.path.basename(p)) and s >= self.cfg["cache_min_mb"] * MB]
         return sorted(rows, key=lambda x: -x[1])[:5]
 
+    def quick_cleanup(self, critical=False):
+        """Прибирання між діагностиками, поки диска мало: великі логи в logrotate, старе з кешів.
+        Повертає рядки звіту."""
+        cfg = self.cfg
+        d0 = self.disk()
+        inv = self.inventory()
+        actions = []
+        logs = self.big_unrotated_logs(inv)
+        if logs:
+            actions += self.add_logrotate(logs)
+        if self.disk_low():
+            actions += self.clean_caches(inv)
+        d1 = self.disk()
+        freed = d1["free"] - d0["free"]
+        after = f"Після цього: зайнято {d1['used_pct']:.0f}%, вільно {fmt_size(d1['free'])}."
+        if actions:
+            log(f"quick cleanup: freed {fmt_size(freed)}; " + "; ".join(actions))
+        if cfg["dry_run"]:
+            return actions
+        # про вдале прибирання мовчимо (лише журнал). На машині з k8s тривога - лист про виселення подів
+        # (check_evictions), без k8s - аварійний лист про майже повний диск
+        if (critical and d1["free"] < cfg["disk_critical_free_pct"] / 100 * d1["total"]
+                and not os.path.isdir("/var/lib/kubelet")):
+            k8s = False
+            self.mail("ТЕРМІНОВО: диск майже заповнений",
+                      f"На {cfg['disk_mount']} вільно лише {fmt_size(d1['free'])} ({100 - d1['used_pct']:.0f}%), "
+                      f"менше аварійного порогу {cfg['disk_critical_free_pct']}%.\n"
+                      + ("На машині працює kubelet (k3s/Kubernetes): за замовчуванням він виселяє поди, коли вільного "
+                         "менше 5%, тобто сервіси в k8s можуть зупинитись.\n" if k8s else "")
+                      + "\nАвтоматично підчистити більше нічого не вдалося"
+                      + (":\n" + "".join(f"  - {a}\n" for a in actions) if actions else ".\n")
+                      + f"{after}\n\nЩо займає місце: vm-guardian status; повний звіт прийде з наступною діагностикою.",
+                      key="disk-critical")
+        return actions
+
+    def grow_after_cleanups(self):
+        """Прибирали більше disk_grow_after_cleanups разів поспіль, а місця все одно мало: +disk_grow_pct диска,
+        хоч би що росло. Стеля витрат, hold і нічне вікно діють як завжди (request_resize)."""
+        cfg, st = self.cfg, self.state
+        n = st.get("cleanups_low", 0)
+        if n <= cfg["disk_grow_after_cleanups"] or "disk_gb" in st["pending"] or st["in_progress"]:
+            return
+        d = self.disk()
+        step = max(1, -(-round(d["total"] / GB) * cfg["disk_grow_pct"] // 100))     # 10% вгору до цілого ГБ
+        reason = (f"Диск: прибирав {n} разів поспіль, але місця все одно мало - на {cfg['disk_mount']} зайнято "
+                  f"{d['used_pct']:.0f}% з {d['total'] / GB:.1f} ГБ, вільно {fmt_size(d['free'])}. "
+                  f"Додаю {cfg['disk_grow_pct']}% (+{step} ГБ).")
+        if cfg["dry_run"]:
+            log("dry_run: would request +disk\n" + reason)
+            return
+        self.request_resize("disk_gb", step, reason, getattr(self, "last_disk_details", "") or "", auto_ceiling=True)
+
+    def short_clear(self, kind):
+        if self.state.get("short_since", {}).pop(kind, None) is not None:
+            self.save()
+
+    def short_step(self, kind, why):
+        """Пам'яті/CPU не вистачає. Повертає (крок, тривала_нестача, why). Нестача безперервно довше за
+        short_grow_after_windows вікон - як із диском після марних прибирань: +short_grow_pct (не менше звичайного
+        кроку) і стеля витрат піднімається, якщо треба (auto_ceiling)."""
+        cfg, st = self.cfg, self.state
+        since = st.setdefault("short_since", {})
+        if kind not in since:
+            since[kind] = time.time()
+            self.save()
+        win = cfg["mem_window_min"] if kind == "memory_mb" else cfg["cpu_window_min"]
+        lasted = time.time() - since[kind]
+        base = cfg["mem_step_mb"] if kind == "memory_mb" else cfg["cpu_step"]
+        if lasted <= cfg["short_grow_after_windows"] * win * 60:
+            return base, False, why
+        pct = cfg["short_grow_pct"]
+        if kind == "memory_mb":
+            total_mb = self.meminfo()["MemTotal"] // MB
+            step = max(base, -(-total_mb * pct // (100 * 1024)) * 1024)     # 10% вгору до цілого ГБ
+            add = f"+{step // 1024} ГБ"
+        else:
+            step = max(base, -(-os.cpu_count() * pct // 100))
+            add = f"ядер +{step}"
+        return step, True, (f"{why}. Нестача триває вже {lasted / 3600:.1f} год без перерви - "
+                            f"додаю {pct}% ({add}).")
+
+    def check_evictions(self):
+        """k8s: нові виселені поди (status.reason=Evicted) -> лист-тривога. Перевіряє не частіше раз на 2 хв."""
+        if not (shutil.which("k3s") or shutil.which("kubectl")) or time.time() - getattr(self, "_evict_ts", 0) < 120:
+            return
+        self._evict_ts = time.time()
+        kc = ["k3s", "kubectl"] if shutil.which("k3s") else ["kubectl"]
+        rc, out = run(kc + ["get", "pods", "-A", "-o", "json"], timeout=30)
+        try:
+            pods = json.loads(out)["items"] if rc == 0 else []
+        except ValueError:
+            return
+        st = self.state
+        seen = set(st.get("evicted_seen", []))
+        new = [p for p in pods if p.get("status", {}).get("reason") == "Evicted" and p["metadata"]["uid"] not in seen]
+        if not st.get("evict_init"):                        # найперша перевірка: наявні виселення старі - не тривога
+            st["evict_init"] = True
+            st["evicted_seen"] = [p["metadata"]["uid"] for p in new][-3000:]
+            self.save()
+            return
+        if not new:
+            return
+        st["evicted_seen"] = (st.get("evicted_seen", []) + [p["metadata"]["uid"] for p in new])[-3000:]
+        st["evict_last"] = time.time()
+        self.save()
+        rc, nodes = run(kc + ["get", "nodes", "-o", "json"], timeout=30)
+        press = []
+        try:
+            for n in json.loads(nodes)["items"] if rc == 0 else []:
+                press += [f"{n['metadata']['name']}: {c['type']}" for c in n["status"].get("conditions", [])
+                          if c["type"].endswith("Pressure") and c["status"] == "True"]
+        except (ValueError, KeyError):
+            pass
+        d = self.disk()
+        rows = collections_counter(f"{p['metadata']['namespace']}/{p['metadata'].get('ownerReferences', [{}])[0].get('name', p['metadata']['name'])}"
+                                   for p in new)
+        why = next((p["status"].get("message", "") for p in new if p["status"].get("message")), "")
+        st_txt = (f"Що я роблю: прибирань поспіль без результату - {st.get('cleanups_low', 0)}"
+                  + (f"; заплановано збільшення диска: +{st['pending']['disk_gb']['step']} ГБ"
+                     if "disk_gb" in st["pending"] else
+                     f"; після {self.cfg['disk_grow_after_cleanups']} докуплю {self.cfg['disk_grow_pct']}% диска"
+                     if st.get("cleanups_low", 0) <= self.cfg["disk_grow_after_cleanups"] else
+                     "; збільшення диска НЕ заплановано (стеля витрат, hold або API - див. vm-guardian status)") + ".\n")
+        if self.cfg["dry_run"]:
+            return
+        self.mail(f"ТРИВОГА: k8s виселяє поди ({len(new)})",
+                  f"Kubernetes виселив {len(new)} под(ів) - сервіси в них зупинені або перезапускаються:\n"
+                  + "".join(f"  {c} x {name}\n" for name, c in rows.most_common(15))
+                  + (f"\nПричина (kubelet): {why}\n" if why else "")
+                  + (f"Тиск на вузлі: {', '.join(press)}\n" if press else "")
+                  + f"\nДиск {self.cfg['disk_mount']}: зайнято {d['used_pct']:.0f}%, вільно {fmt_size(d['free'])}.\n{st_txt}",
+                  key="k8s-evict", cooldown_h=self.cfg["evict_alert_cooldown_h"])
+
     def diagnose_disk(self):
         """п.2: чому не вистачає диска і що з цим робити."""
         cfg = self.cfg
@@ -1391,6 +1685,21 @@ class Guardian:
             hit = self.app_of(p, inv)
             if hit and hit not in advised and hit["app"].get("advice"):
                 advised.append(hit)
+        s3 = []
+        for p, g, s in top:
+            hit = self.app_of(p, inv)
+            if hit and hit not in s3 and hit["app"].get("s3"):
+                s3.append(hit)
+        if s3:
+            where += ("\nРЕКОМЕНДАЦІЯ: перенести дані в S3 замість докупівлі диска.\n"
+                      "Диск сервера через API можна лише збільшити - кожен докуплений гігабайт лишається в рахунку "
+                      "назавжди, навіть коли дані підуть. Цей софт уміє тримати дані в S3-сумісному об'єктному "
+                      "сховищі (Fiberax Object Storage), тоді диску потрібна лише система й БД:\n" +
+                      "".join(f"  {h['app']['name']}: {h['app']['s3']['what']}\n"
+                              f"      як: {h['app']['s3']['how']}\n"
+                              + (f"      наявні дані: {h['app']['s3']['migrate']}\n" if h['app']['s3'].get('migrate') else "")
+                              + (f"      документація: {h['app']['s3']['docs']}\n" if h['app']['s3'].get('docs') else "")
+                              for h in s3))
         if advised:
             where += "\nЩо відомо про цей софт:\n" + "".join(f"  {h['app']['name']}: {h['app']['advice']}\n" for h in advised)
         baks = []
@@ -1410,10 +1719,9 @@ class Guardian:
                       "".join(f"  {fmt_size(s):>10}  {p}\n" for p, s in hints))
         after = f"Після цього: зайнято {d1['used_pct']:.0f}%, вільно {fmt_size(d1['free'])}.\n"
         details = f"{done}{after}\n{where or 'Помітного росту тек не знайшов.'}"
+        self.last_disk_details = details
         if not self.disk_low(d1):
-            if actions and not cfg["dry_run"]:
-                self.mail("Диск закінчувався — підчистив сам", f"{head}\n\n{details}")   # звіт про зроблене не глушимо
-            return details
+            return details                                  # прибрав досить - мовчимо
         # місця все ще мало: чи це дані, під які власник дозволив докуповувати диск?
         allowed = [(p, g, s) for p, g, s in top if self.is_growable(p)]
         weight = lambda rows: sum((g if g is not None else s) for p, g, s in rows)
@@ -1424,14 +1732,10 @@ class Guardian:
                 log("dry_run: would request +disk\n" + reason)
             else:
                 self.request_resize("disk_gb", cfg["disk_step_gb"], reason, details)
-        elif not cfg["dry_run"]:
-            who = "\n".join(f"  {p}\n      -> {self.owner_of(p, inv)}" for p, g, s in top[:3]) or "  не визначив"
-            hint = (f"\nЯкщо це нормальний ріст даних і під нього можна докуповувати диск автоматично:\n"
-                    f"  vm-guardian allow-growth '{top[0][0]}'\n" if top else "")
-            self.mail("Не вистачає диска: росте те, під що диск автоматично не докуповується",
-                      f"{head}\n\nНайбільше росте:\n{who}\n\nДиск автоматично НЕ збільшую - цих даних немає в списку дозволених "
-                      f"({', '.join(cfg['grow_paths']) or 'список порожній'}).{hint}\n{details}",
-                      key="disk-other")
+        else:
+            # листа не шлемо: якщо прибирання не допоможе, після disk_grow_after_cleanups спроб диск докупиться
+            # (у листі про це буде і цей звіт), а виселення подів має окремий лист
+            log("disk low, growth is not in grow_paths; top: " + "; ".join(p for p, g, s in top[:3]))
         return details
 
     def set_grow_paths(self, paths):
@@ -1495,10 +1799,30 @@ class Guardian:
             return
         if now - (st["du"][-1]["ts"] if st["du"] else 0) > cfg["du_interval_h"] * 3600:
             self.du_snapshot()
-        if self.disk_low() and now - st["last_diag"] > cfg["disk_diag_cooldown_h"] * 3600 and "disk_gb" not in st["pending"]:
-            st["last_diag"] = now
+        self.check_evictions()
+        if self.disk_low():
+            d = self.disk()
+            critical = d["free"] < cfg["disk_critical_free_pct"] / 100 * d["total"]
+            cleaned = True
+            if now - st["last_diag"] > cfg["disk_diag_cooldown_h"] * 3600 and "disk_gb" not in st["pending"]:
+                st["last_diag"] = st["last_cleanup"] = now
+                self.save()
+                self.diagnose_disk()                    # діагностика сама теж прибирає
+            elif now - st.get("last_cleanup", 0) >= (120 if critical else cfg["disk_cleanup_cooldown_min"] * 60):
+                # прибирання не чекає ні кулдауну діагностики, ні нічного вікна для докупівлі диска,
+                # ні стелі витрат: воно нічого не купує
+                st["last_cleanup"] = now
+                self.save()
+                self.quick_cleanup(critical)
+            else:
+                cleaned = False
+            if cleaned and self.disk_low():
+                st["cleanups_low"] = st.get("cleanups_low", 0) + 1
+                self.save()
+                self.grow_after_cleanups()
+        elif st.get("cleanups_low"):
+            st["cleanups_low"] = 0
             self.save()
-            self.diagnose_disk()
         mem = self.window("mem_avail_pct", cfg["mem_window_min"])
         psi = self.window("mem_psi", cfg["mem_window_min"])
         why = None
@@ -1521,13 +1845,20 @@ class Guardian:
                    f"(тиск пам'яті PSI, поріг {cfg['mem_psi_pct']}%); доступно {s['mem_avail_pct']:.0f}%, "
                    f"своп зайнято {(mi['SwapTotal'] - mi['SwapFree']) // MB} з {mi['SwapTotal'] // MB} МБ")
         if why:
-            self.request_resize("memory_mb", cfg["mem_step_mb"], "Пам'ять: " + why,
-                                "Найбільші споживачі пам'яті:\n" + self.top_procs("rss"))
+            step, persistent, why = self.short_step("memory_mb", why)
+            self.request_resize("memory_mb", step, "Пам'ять: " + why,
+                                "Найбільші споживачі пам'яті:\n" + self.top_procs("rss"), auto_ceiling=persistent)
+        else:
+            self.short_clear("memory_mb")
         cpu = self.window("cpu", cfg["cpu_window_min"])
         if cpu is not None and cpu > cfg["cpu_busy_pct"]:
-            self.request_resize("cores", cfg["cpu_step"],
-                                f"CPU: середнє завантаження {cpu:.0f}% за {cfg['cpu_window_min']} хв (поріг {cfg['cpu_busy_pct']}%), ядер {os.cpu_count()}",
-                                "Найбільші споживачі CPU:\n" + self.top_procs("pcpu"))
+            step, persistent, why = self.short_step(
+                "cores", f"середнє завантаження {cpu:.0f}% за {cfg['cpu_window_min']} хв (поріг {cfg['cpu_busy_pct']}%), "
+                         f"ядер {os.cpu_count()}")
+            self.request_resize("cores", step, "CPU: " + why,
+                                "Найбільші споживачі CPU:\n" + self.top_procs("pcpu"), auto_ceiling=persistent)
+        else:
+            self.short_clear("cores")
         self.execute_pending()
 
     def loop(self):
@@ -1562,6 +1893,8 @@ class Guardian:
                 print(f"      дані:   {d}{'   [диск докуповується]' if self.is_growable(d) else ''}")
             for b in h["backups"]:
                 print(f"      бекапи: {b}")
+            if a.get("s3"):
+                print(f"      S3:     {a['s3']['what']}")
             for c in a.get("cleanup", []):
                 for name, cmd in self.cleanup_cmds(c, h):
                     print(f"      чищення: {' '.join(cmd)}")
@@ -1623,6 +1956,10 @@ def main():
         print("Великі логи поза logrotate:" if logs else "Великих логів поза logrotate немає.")
         for p, s, _ in logs:
             print(f"  {fmt_size(s):>10}  {p}")
+        vers = g.old_versions()
+        print("Старі версії програм (видаляться):" if vers else "Старих версій програм, які можна видалити, немає.")
+        for name, d, drop, size in vers:
+            print(f"  {fmt_size(size):>10}  {name}: {', '.join(os.path.basename(p) for p in drop)}  ({d})")
         print("Теки-кеші:")
         for p, (why, age) in sorted(g.find_caches(g.inventory()).items()):
             print(f"  {p}  ({why}, файли старші за {age} днів)")
