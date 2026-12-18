@@ -969,10 +969,31 @@ class Guardian:
 
     # ---------- disk diagnosis (п.2)
 
+    def bind_mounts(self):
+        """Точки монтування, що показують частину того самого диска ще раз (bind: томи подів k8s, subPath,
+        docker bind). du -x через них проходить і рахує ті самі дані двічі - їх виключаємо."""
+        mounts, dev = [], None
+        try:
+            with open("/proc/self/mountinfo") as f:
+                rows = [l.split(" - ")[0].split() for l in f]
+        except OSError:
+            return []
+        unesc = lambda x: re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1), 8)), x)
+        for r in rows:
+            if unesc(r[4]) == self.cfg["disk_mount"]:
+                dev = r[2]
+        root = self.cfg["disk_mount"].rstrip("/") + "/"
+        for r in rows:
+            mp = unesc(r[4])
+            if r[2] == dev and mp != self.cfg["disk_mount"] and mp.startswith(root):
+                mounts.append(mp)
+        return sorted(set(mounts))
+
     def du_snapshot(self):
         """Розміри тек (du -x, без інших ФС) глибиною du_depth; зберігаємо історію для пошуку росту."""
+        excl = [f"--exclude={glob.escape(m)}" for m in self.bind_mounts()]
         rc, out = run(["nice", "-n", "19", "ionice", "-c", "3", "du", "-xb", f"--max-depth={self.cfg['du_depth']}",
-                       self.cfg["disk_mount"]], timeout=1800)
+                       *excl, self.cfg["disk_mount"]], timeout=1800)
         sizes = {}
         for line in out.splitlines():
             p = line.split("\t", 1)

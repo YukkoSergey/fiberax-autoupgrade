@@ -21,6 +21,9 @@ A single Python 3 file using only the standard library. Runs as a systemd servic
    row), +10% of disk, and the e-mail about it says which directory grew, who owns it (container, pod, service,
    process) and by how much.
 
+Growth is measured with `du` on the disk itself. Bind mounts of the same disk (Kubernetes pod volumes and
+`subPath`s, which show a PVC directory a second time) are skipped, so the same data is not counted twice.
+
 Steps 1–2 (rotating logs and cleaning caches) run every 15 minutes while space is short (`disk_cleanup_cooldown_min`).
 They do not wait for the 6-hour cooldown of the full diagnosis and its e-mail (`disk_diag_cooldown_h`), for the night
 window, or for the spending ceiling, because cleaning buys nothing. Logs of known software (the `logs` field in
