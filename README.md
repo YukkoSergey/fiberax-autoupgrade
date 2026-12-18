@@ -77,6 +77,27 @@ next night. A queued disk increase is dropped if space has been freed in the mea
 **Solo and GPU servers** (plans and fixed packages): nothing is increased; the owner gets an e-mail with the list
 of plans and prices. Automatic increases work on Cluster Server.
 
+## Advice from an LLM
+
+Once a week (`llm_advice_days`) the daemon builds a text snapshot of the machine and asks an LLM where disk, memory,
+CPU or money can be saved. The snapshot holds resources and the last 7 days of memory use, the monthly cost by
+item and upgrade prices, the largest directories with their owners and what grew, Docker and k3s images, containers,
+pods with their usage and limits, running services and timers, the top memory and CPU consumers, known software, and
+what vm-guardian already cleans itself. Before sending, anything that looks like a password, key, token or e-mail
+address is masked.
+
+The API is OpenAI-compatible (`llm_url`, default `https://litellm.u-ai.cloud/v1`, model `llm_model`, default
+`gemma-4-31b`), with the key in `llm_token_file` (`/etc/vm-guardian/llm.token`, mode 600). Without the key file this
+is off. The model is told to check what it suggests against the snapshot: no `prune` when Docker shows nothing
+reclaimable, no memory cut while swap is more than half used or memory pressure is not zero, nothing vm-guardian
+already does, no deleting user data, databases or backups. Facts the snapshot cannot show (for example "Nextcloud
+files are already in S3") go into `llm_notes`, and the model is told not to suggest them.
+
+The advice is only advice: nothing from it is run. Each report, with the snapshot that was sent, is saved as
+`/var/lib/vm-guardian/advice-*.md` (the last 8 are kept). An e-mail is sent only if one item frees at least 1 GB of
+disk (`llm_mail_min_gb`), 1024 MB of memory (`llm_mail_min_mb`) or 1 EUR a month (`llm_mail_min_eur`). The request
+runs in the background, so monitoring does not wait for the model.
+
 ## Known software
 
 The daemon is not tied to any particular application: it discovers containers, volumes, processes, logs and
@@ -116,6 +137,7 @@ add resources. The installer also warns if there is neither `sendmail` nor SMTP 
 | `vm-guardian allow-growth <dir>` | allow growing the disk for this data |
 | `vm-guardian apps` | known software found and profile coverage of the image catalogue |
 | `vm-guardian diagnose` | disk diagnosis without changing anything |
+| `vm-guardian advise [--mail]` | ask the LLM now where resources can be saved; `--mail` also sends it |
 | `vm-guardian hold <disk_gb\|memory_mb\|cores>` | observe only: when short, send an e-mail but do not increase; a queued increase is cancelled |
 | `vm-guardian release <kind>` | allow automatic increases of this resource again |
 | `vm-guardian resume` | lift the stop after the ceiling was exceeded |

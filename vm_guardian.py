@@ -16,7 +16,7 @@ vm-guardian - демон, що стежить за ресурсами цієї �
   Саме збільшення (з перезавантаженням) виконується лише в годину найменшого навантаження.
 
 Тільки стандартна бібліотека. Запуск: vm_guardian.py run | setup [--stop EUR] [--warn EUR] [--grow шляхи] [--mail адреса]
-        | allow-growth <тека> | hold|release <disk_gb|memory_mb|cores> | apps | status | diagnose | resume | test-mail
+        | allow-growth <тека> | hold|release <disk_gb|memory_mb|cores> | apps | status | diagnose | advise [--mail] | resume | test-mail
 """
 import datetime as dt
 import fnmatch
@@ -34,6 +34,7 @@ import stat
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -132,6 +133,17 @@ DEFAULTS = {
     "du_depth": 6,
     "du_min_mb": 100,
     "growth_min_mb": 200,
+    # поради від LLM (OpenAI-сумісний API, напр. LiteLLM): що можна заощадити на цій машині. Лише поради - нічого
+    # не виконується. Без файла з ключем вимкнено.
+    "llm_url": "https://litellm.u-ai.cloud/v1",
+    "llm_model": "gemma-4-31b",
+    "llm_token_file": "/etc/vm-guardian/llm.token",
+    "llm_advice_days": 7,                   # як часто питати автоматично; 0 - лише вручну (vm-guardian advise)
+    "llm_timeout_s": 600,
+    "llm_mail_min_gb": 1,                   # лист - лише якщо хоч одна порада звільняє стільки ГБ диска...
+    "llm_mail_min_eur": 1,                  # ...або заощаджує стільки EUR/міс
+    "llm_mail_min_mb": 1024,                # ...або стільки МБ пам'яті
+    "llm_notes": [],                        # факти від власника, яких не видно зі знімка (напр. "Nextcloud уже в S3")
 }
 
 # Теки з такими файлами - сховище СУБД: "логи" там є журналами транзакцій, їх не чіпаємо.
@@ -262,7 +274,8 @@ class Guardian:
             log(f"профілі софту не завантажено ({apps_file}): {e}")
         self.state = {"mail_sent": {}, "du": [], "pending": {}, "in_progress": None,
                       "added_eur": 0.0, "halted": False, "resizes": [], "last_diag": 0, "last_cleanup": 0,
-                      "cleanups_low": 0, "evicted_seen": [], "evict_last": 0}
+                      "cleanups_low": 0, "evicted_seen": [], "evict_last": 0,
+                      "advice_ts": time.time()}
         try:
             with open(self.cfg["state_file"]) as f:
                 self.state.update(json.load(f))
@@ -1860,6 +1873,8 @@ class Guardian:
         else:
             self.short_clear("cores")
         self.execute_pending()
+        self.advise_collect()
+        self.advise_due()
 
     def loop(self):
         log(f"vm-guardian started; mail_to={self.cfg['mail_to']} dry_run={self.cfg['dry_run']}")
@@ -1869,6 +1884,238 @@ class Guardian:
             except Exception as e:                          # демон не має падати через разову помилку
                 log(f"tick error: {type(e).__name__}: {e}")
             time.sleep(self.cfg["interval_s"])
+
+    # ---------- поради LLM
+
+    _SECRET_WORD = r"(?i:pass(?:word|wd)?|pwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth)"
+    SECRET_RE = re.compile(r"([\w-]*" + _SECRET_WORD + r"[\w-]*\s*[=:]\s*(?:(?i:bearer|basic)\s+)?"
+                           r"|--?[\w-]*" + _SECRET_WORD + r"[\w-]*\s+|(?i:bearer)\s+)[^\s,;]+"
+                           r"|\b(?=[\w-]*[a-z])(?=[\w-]*[A-Z])(?=[\w-]*\d)[\w-]{32,}\b"     # схоже на ключ
+                           r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+                           r"|://[^/\s:@]+:[^/\s@]+@")
+
+    @classmethod
+    def redact(cls, text):
+        """Прибрати з тексту все схоже на паролі, ключі, токени й адреси пошти - перед відправкою в LLM."""
+        def sub(m):
+            if m.group(1):
+                return m.group(1) + "***"
+            return "://***@" if m.group(0).startswith("://") else "***"
+        return cls.SECRET_RE.sub(sub, text)
+
+    def machine_snapshot(self):
+        """Текстовий знімок машини для LLM: ресурси, гроші, що де лежить і чиє, що росте, що можна чистити."""
+        out, inv = [], self.inventory()
+        sec = lambda title, body: out.append(f"## {title}\n{body.rstrip()}\n")
+        d, mi = self.disk(), self.meminfo()
+        sec("Ресурси", f"диск {self.cfg['disk_mount']}: {d['total'] / GB:.1f} ГБ, зайнято {d['used_pct']:.0f}%, "
+                        f"вільно {fmt_size(d['free'])}\nпам'ять {mi['MemTotal'] // MB} МБ, доступно "
+                        f"{mi['MemAvailable'] // MB} МБ; своп {mi['SwapTotal'] // MB} МБ, зайнято "
+                        f"{(mi['SwapTotal'] - mi['SwapFree']) // MB} МБ\nядер {os.cpu_count()}, load "
+                        f"{' '.join(f'{x:.2f}' for x in os.getloadavg())}")
+        try:
+            info = self.monthly_cost()
+            pr = info["prices"]
+            steps = {k: self.delta_eur(pr, k, st) for k, st in (("disk_gb", 1), ("memory_mb", 1024), ("cores", 1))}
+            sec("Гроші (EUR/міс, VM увімкнена весь місяць)",
+                f"зараз {info['cost']:.2f}: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(info["items"].items()))
+                + f"\nціна: +1 ГБ диска {steps['disk_gb']:.2f}, +1 ГБ пам'яті {steps['memory_mb']:.2f}, "
+                  f"+1 ядро {steps['cores']:.2f}\nДиск на Fiberax можна лише збільшити, зменшити не можна; "
+                  f"пам'ять і ядра можна зменшити (з перезавантаженням).\n"
+                + f"стеля витрат {self.cfg['stop_eur']}, попередження {self.cfg['warn_eur']}")
+        except Exception as e:
+            sec("Гроші", f"API недоступний: {e}")
+        try:
+            psi = open("/proc/pressure/memory").read().split("\n")[0]
+        except OSError:
+            psi = "немає даних"
+        mem_hist = self.mem_history()
+        sec("Пам'ять за 7 днів", f"тиск пам'яті зараз (PSI): {psi}\n{mem_hist}")
+        sec("Історія збільшень", self.resize_history())
+        du = self.state["du"][-1]["sizes"] if self.state["du"] else {}
+        binds = self.bind_mounts()                          # старі знімки могли рахувати томи подів двічі
+        du = {p: v for p, v in du.items() if not any(b.startswith(p.rstrip("/") + "/volume") for b in binds)
+              or p.count("/") < 6}
+        if du:
+            root = self.cfg["disk_mount"]
+            leaf = [p for p in du if p != root and
+                    not any(c != p and c.startswith(p.rstrip("/") + "/") and du[c] >= 0.7 * du[p] for c in du)]
+            rows = sorted(leaf, key=lambda p: -du[p])[:30]
+            sec("Найбільші теки (du)", "\n".join(
+                f"{fmt_size(du[p]):>10}  {p}" + (f"  <- {self.owner_of(p, inv)}" if self.owner_of(p, inv) else "")
+                for p in rows))
+            g, since = self.growers(du)
+            if since:
+                sec(f"Що виросло з {dt.datetime.fromtimestamp(since, dt.timezone.utc):%Y-%m-%d}", "\n".join(
+                    f"+{fmt_size(x)} (тепер {fmt_size(sz)})  {p}" for p, x, sz in g) or "нічого помітного")
+        for title, cmd in (("Docker: зайнято", ["docker", "system", "df"]),
+                           ("Docker: образи", ["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.Size}} {{.CreatedSince}}"]),
+                           ("Docker: контейнери", ["docker", "ps", "-a", "--format", "{{.Names}} {{.Image}} {{.Status}} {{.Size}}"]),
+                           ("k3s: образи", ["k3s", "crictl", "images"]),
+                           ("k3s: поди", ["k3s", "kubectl", "get", "pods", "-A", "-o", "wide"]),
+                           ("k3s: споживання подів", ["k3s", "kubectl", "top", "pods", "-A"]),
+                           ("k3s: requests/limits", ["k3s", "kubectl", "get", "pods", "-A", "-o",
+                            "custom-columns=NS:.metadata.namespace,POD:.metadata.name,REQ:.spec.containers[*].resources.requests,LIM:.spec.containers[*].resources.limits"]),
+                           ("k3s: PVC", ["k3s", "kubectl", "get", "pvc", "-A"]),
+                           ("systemd: сервіси, що працюють", ["systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain"]),
+                           ("Таймери", ["systemctl", "list-timers", "--no-legend", "--all"]),
+                           ("journald", ["journalctl", "--disk-usage"])):
+            if shutil.which(cmd[0]):
+                rc, o = run(cmd, timeout=60)
+                if rc == 0 and o.strip():
+                    sec(title, "\n".join(o.splitlines()[:60]))
+        sec("Найбільші споживачі пам'яті", self.top_procs("rss"))
+        sec("Найбільші споживачі CPU", self.top_procs("pcpu"))
+        apps = []
+        for h in inv["apps"]:
+            a = h["app"]
+            apps.append(f"{a['name']}: дані {', '.join(h['data']) or '-'}"
+                        + (f"; бекапи {', '.join(h['backups'])}" if h["backups"] else "")
+                        + (f"; вміє S3: {a['s3']['what']}" if a.get("s3") else "")
+                        + (f"; порада профілю: {a['advice']}" if a.get("advice") else ""))
+        sec("Відомий софт", "\n".join(apps) or "-")
+        caches = self.find_caches(inv)
+        sec("Кеші, які vm-guardian уже чистить сам (файли старші за N днів)",
+            "\n".join(f"{p} ({why}, {age} дн.)" for p, (why, age) in sorted(caches.items())[:40]) or "-")
+        logs = self.big_unrotated_logs(inv)
+        if logs:
+            sec("Великі логи без logrotate", "\n".join(f"{fmt_size(sz)} {p}" for p, sz, *_ in logs[:20]))
+        sec("Що vm-guardian робить сам", "ротація логів (logrotate для великих логів); чищення тек-кешів зі списку вище; "
+            "видалення старих версій програм (" + ", ".join(o["name"] for o in self.cfg["old_versions"])
+            + ", лишається лише поточна - тут більше нічого не звільнити); docker build-кеш старший за 7 днів і "
+            "dangling-образи; кошик і версії Nextcloud за його політикою; докупівля диска/пам'яті/CPU в межах стелі.")
+        if self.cfg["llm_notes"]:
+            sec("Факти від власника (вже зроблено або так задумано - не радь цього)",
+                "\n".join("- " + n for n in self.cfg["llm_notes"]))
+        return self.redact("\n".join(out))
+
+    def mem_history(self):
+        """Мінімум доступної пам'яті й максимум свопу за 7 днів з метрик Fiberax (якщо є) - щоб LLM не радила зрізати
+        пам'ять за одним спокійним моментом."""
+        try:
+            sid = self.server_id()
+            start = utcnow() - dt.timedelta(days=7)
+            data = self.api.get(f"/servers/{sid}/metrics?type=memory&step=3600&start={start:%Y-%m-%dT%H:%M:%SZ}"
+                                f"&end={utcnow():%Y-%m-%dT%H:%M:%SZ}")
+            lines = []
+            for series in data.get("series", data if isinstance(data, list) else []):
+                vals = [p[1] if isinstance(p, list) else p.get("value") for p in series.get("points", series.get("data", []))]
+                vals = [float(v) for v in vals if v is not None]
+                if vals:
+                    f = (lambda v: fmt_size(v)) if max(vals) > 1e6 else (lambda v: f"{v:.1f}")
+                    lines.append(f"{series.get('name')} (погодинно, з кешем ОС): мін {f(min(vals))}, "
+                                 f"сер {f(statistics.mean(vals))}, макс {f(max(vals))}")
+            return "\n".join(lines) or "метрики пам'яті з API порожні"
+        except Exception as e:
+            return f"метрики пам'яті з API недоступні ({type(e).__name__})"
+
+    ADVICE_PROMPT = (
+        "Ти - досвідчений адміністратор Linux. Нижче знімок однієї віртуальної машини (Fiberax). Знайди, де можна "
+        "заощадити диск, пам'ять, CPU або гроші. Лише конкретні речі, які видно зі знімка; не вигадуй даних, "
+        "яких немає.\n"
+        "Обов'язкові перевірки перед кожною порадою:\n"
+        "- Не пропонуй те, що vm-guardian уже робить сам (розділ «Що vm-guardian робить сам»).\n"
+        "- Образи й томи Docker: дивись колонку RECLAIMABLE у «Docker: зайнято». Якщо там 0 - образи використовуються, "
+        "prune нічого не звільнить, не пропонуй. Не пропонуй docker image prune -a / volume prune без конкретних імен.\n"
+        "- Зменшувати пам'ять чи ядра можна лише якщо запасу вистачає з урахуванням свопу і піку: якщо своп зайнятий "
+        "більше ніж наполовину або тиск пам'яті (PSI) не нульовий - пам'ять НЕ зменшувати. Зважай на розділ «Пам'ять за 7 днів».\n"
+        "- Не пропонуй видаляти дані користувачів, бази даних, бекапи чи робочі теки проєктів; можна радити обмежити їхній "
+        "ріст (ротація, строк зберігання, S3), вказавши налаштування.\n"
+        "- Економія в EUR - лише якщо зменшується ресурс, за який платять (ціни в розділі «Гроші»). Диск на Fiberax "
+        "зменшити не можна, тож звільнений диск дає 0 EUR, але відкладає докупівлю.\n"
+        "- Команди мають бути безпечні для перевірки; руйнівні команди (rm, prune, drop) - лише з точним шляхом чи іменем.\n"
+        "Відповідай ЛИШЕ JSON-масивом (без markdown) з об'єктами: "
+        '{"title": "коротко", "why": "що саме видно у знімку (цифри)", "saves_disk_gb": число, "saves_ram_mb": число, '
+        '"saves_eur_month": число, "risk": "низький|середній|високий", "how": "що зробити", '
+        '"commands": ["команди"]}. Українською. Найвигідніші - першими. Максимум 8. '
+        "Якщо нічого вартого немає - порожній масив [].")
+
+    def ask_llm(self, snapshot):
+        with open(self.cfg["llm_token_file"]) as f:
+            key = f.read().strip()
+        body = {"model": self.cfg["llm_model"], "temperature": 0, "max_tokens": 4000,
+                "messages": [{"role": "system", "content": self.ADVICE_PROMPT},
+                             {"role": "user", "content": snapshot}]}
+        req = urllib.request.Request(self.cfg["llm_url"].rstrip("/") + "/chat/completions",
+                                     data=json.dumps(body).encode(), method="POST",
+                                     headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.cfg["llm_timeout_s"]) as r:
+            txt = json.load(r)["choices"][0]["message"]["content"] or ""
+        m = re.search(r"\[.*\]", txt, re.S)
+        try:
+            items = json.loads(m.group(0)) if m else []
+        except ValueError:
+            items = None
+        return items, txt
+
+    @staticmethod
+    def format_advice(items):
+        num = lambda x: float(x) if isinstance(x, (int, float)) or re.fullmatch(r"[\d.]+", str(x or "")) else 0.0
+        out = []
+        for i, a in enumerate(items, 1):
+            gain = [f"{num(a.get('saves_disk_gb')):g} ГБ диска" if num(a.get("saves_disk_gb")) else "",
+                    f"{num(a.get('saves_ram_mb')):g} МБ пам'яті" if num(a.get("saves_ram_mb")) else "",
+                    f"{num(a.get('saves_eur_month')):g} EUR/міс" if num(a.get("saves_eur_month")) else ""]
+            out.append(f"{i}. {a.get('title', '?')}" + (f"  [{', '.join(g for g in gain if g)}]" if any(gain) else "")
+                       + f"  ризик: {a.get('risk', '?')}\n   Чому: {a.get('why', '')}\n   Що зробити: {a.get('how', '')}\n"
+                       + "".join(f"     $ {c}\n" for c in a.get("commands") or []))
+        return "\n".join(out)
+
+    def advise(self):
+        """Знімок -> LLM -> (звіт, варто_писати). Звіт зберігається в /var/lib/vm-guardian/advice-*.md."""
+        snap = self.machine_snapshot()
+        items, raw = self.ask_llm(snap)
+        num = lambda x: float(x) if isinstance(x, (int, float)) or re.fullmatch(r"[\d.]+", str(x or "")) else 0.0
+        if items is None:
+            report, worth = "Модель відповіла не JSON-ом, як є:\n\n" + raw, False
+        else:
+            report = self.format_advice(items) or "Порад немає: модель не знайшла, на чому помітно заощадити."
+            c = self.cfg
+            worth = any(num(a.get("saves_disk_gb")) >= c["llm_mail_min_gb"] or num(a.get("saves_eur_month")) >= c["llm_mail_min_eur"]
+                        or num(a.get("saves_ram_mb")) >= c["llm_mail_min_mb"] for a in items)
+        sdir = os.path.dirname(self.cfg["state_file"])
+        path = os.path.join(sdir, f"advice-{utcnow():%Y%m%d-%H%M}.md")
+        with open(path, "w") as f:
+            f.write(f"# Поради {self.cfg['llm_model']}, {utcnow():%Y-%m-%d %H:%M} UTC\n\n{report}\n\n"
+                    f"---\n## Знімок, надісланий моделі\n\n{snap}\n")
+        os.chmod(path, 0o600)
+        for old in sorted(glob.glob(os.path.join(sdir, "advice-*.md")))[:-8]:
+            os.remove(old)
+        return report, worth, path
+
+    def advise_due(self):
+        """Раз на llm_advice_days - у фоні (модель думає хвилинами), результат забирає tick."""
+        days = self.cfg["llm_advice_days"]
+        if (not days or not os.path.exists(self.cfg["llm_token_file"]) or getattr(self, "advice_thread", None)
+                or time.time() - self.state.get("advice_ts", 0) < days * 86400):
+            return
+        self.state["advice_ts"] = time.time()
+        self.save()
+        self.advice_result = None
+
+        def work():
+            try:
+                self.advice_result = self.advise()
+            except Exception as e:
+                self.advice_result = e
+        self.advice_thread = threading.Thread(target=work, daemon=True)
+        self.advice_thread.start()
+
+    def advise_collect(self):
+        t = getattr(self, "advice_thread", None)
+        if not t or t.is_alive():
+            return
+        self.advice_thread, res = None, self.advice_result
+        if isinstance(res, Exception):
+            log(f"llm advice failed: {type(res).__name__}: {res}")
+            return
+        report, worth, path = res
+        log(f"llm advice saved to {path}; mail: {worth}")
+        if worth:
+            self.mail("Поради, як заощадити ресурси",
+                      f"Модель {self.cfg['llm_model']} переглянула знімок машини і радить таке. Я нічого з цього "
+                      f"не виконую сам - лише поради; перевір перед тим, як робити.\n\n{report}\n"
+                      f"Повний звіт зі знімком: {path}\nВручну: vm-guardian advise")
 
     def apps_report(self):
         """Який софт із маркетплейсу Fiberax покрито профілями і що з нього знайдено на цій машині."""
@@ -1989,6 +2236,14 @@ def main():
             g.state.update(halted=False, halt_reason="")
             g.save()
         print("Автозбільшення знову дозволено (якщо витрати все ще впираються в стелю - зупиниться знову).")
+    elif cmd == "advise":                                   # спитати LLM зараз; --mail - надіслати й листом
+        if not os.path.exists(g.cfg["llm_token_file"]):
+            sys.exit(f"немає ключа LLM: {g.cfg['llm_token_file']}")
+        print(f"Збираю знімок і питаю {g.cfg['llm_model']} (це може тривати кілька хвилин)...", flush=True)
+        report, worth, path = g.advise()
+        print(report + f"\nЗвіт зі знімком: {path}")
+        if "--mail" in sys.argv:
+            g.mail("Поради, як заощадити ресурси", report + f"\nПовний звіт зі знімком: {path}")
     elif cmd == "test-mail":
         ok = g.mail("тестовий лист", "Перевірка доставки пошти від vm-guardian.")
         print("sendmail прийняв лист" if ok else "sendmail НЕ прийняв лист")
